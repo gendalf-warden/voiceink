@@ -6,34 +6,52 @@
         <description>VoiceInk macOS dictation app — release feed</description>
         <language>en</language>
         <item>
-            <title>Version 0.5.015</title>
-            <pubDate>Mon, 29 Jun 2026 06:21:04 +0000</pubDate>
-            <sparkle:version>0.5.015</sparkle:version>
-            <sparkle:shortVersionString>0.5.015</sparkle:shortVersionString>
+            <title>Version 0.5.016</title>
+            <pubDate>Fri, 04 Sep 2026 06:51:04 +0000</pubDate>
+            <sparkle:version>0.5.016</sparkle:version>
+            <sparkle:shortVersionString>0.5.016</sparkle:shortVersionString>
             <sparkle:minimumSystemVersion>13.0</sparkle:minimumSystemVersion>
             <description><![CDATA[
-<h3>Fixed — low-RAM file transcription hang (Katya&#x27;s M2 8 GB)</h3>
-<p>On ≤8 GB machines, a long file transcription (Katya: 92-min / 184-chunk meeting)</p>
-<p>could hang both servers on the first attempt: the LLM <code>warmup</code> timed out, then the</p>
-<p>whisper-server watchdog fired (<code>SIGTERM ignored → SIGKILL</code>), and the app had to be</p>
-<p>force-relaunched before a retry succeeded.</p>
+<h3>Fixed — LLM post-processing ran entirely on CPU (Metal backend never registered)</h3>
 
-<p><strong>Cause:</strong> the low-RAM &quot;sequential ASR→LLM phases&quot; mitigation was only sequential at</p>
-<p>the *request* level. <code>runPipeline</code> eager-loaded the llama-server at the *start* of the</p>
-<p>file transcription, so its ~2.5 GB working set sat resident in RAM throughout the</p>
-<p>entire whisper ASR pass — exactly the working-set overlap the mitigation was meant to</p>
-<p>prevent → swap thrash → timeouts.</p>
+<p>A 1h47m file took 27:14 (3.9x realtime). Whisper finished all 215 chunks in ~5 min</p>
+<p>(~21x realtime); the remaining ~22 min was the LLM stage alone.</p>
 
-<p><strong>Fix:</strong> in low-RAM mode the LLM is now loaded *between* phases — Phase 1 runs all ASR</p>
-<p>with whisper as the only resident model, then the llama-server is brought up only for</p>
-<p>Phase 2 post-processing. <code>runLLM</code> checks server liveness live (instead of a captured</p>
-<p>ready-flag) so it works whether the LLM was loaded eagerly (normal path) or lazily</p>
-<p>mid-pipeline (low-RAM path). Non-low-RAM behaviour is unchanged. <code>FileTranscriptionManager.swift</code> only.</p>]]></description>
+<p><strong>Cause:</strong> the <code>libggml-metal.so</code> shipped in the 0.5.012–0.5.015 bundles was never</p>
+<p>loaded. The server started normally on the CPU backend alone — no error, no warning —</p>
+<p>which made <code>-ngl 99</code> a no-op and ran the whole 3B model on 4 CPU threads. Measured on</p>
+<p>an M3 Max: 58 tok/s prompt eval + 31 tok/s generation, 9.69 s for one 30s chunk.</p>
+
+<p><strong>Fix:</strong> rebuilding the bundle against the current ggml 0.9.11 resolves it — the</p>
+<p>refreshed loader finds <code>libggml-metal.so</code> next to <code>llama-server</code> by name. Verified on a</p>
+<p>simulated clean machine (homebrew ggml denied): all three backends load from</p>
+<p><code>Contents/Resources/</code>, 1200 tok/s prompt eval + 96 tok/s generation, <strong>1.47 s</strong> per</p>
+<p>chunk — 6.6x faster than before.</p>
+
+<p>Projected for the same 1h47m file: ~27 min → ~9 min (3.9x → ~12x realtime).</p>
+
+<h3>Added — backend diagnostics for llama-server</h3>
+
+<p><code>LlamaClient</code> now logs ggml&#x27;s <code>load_backend:</code> lines at startup and warns explicitly</p>
+<p>when no Metal backend registered. Nothing reported the degraded state above, which is</p>
+<p>why it survived four releases.</p>
+
+<h3>Fixed — llama-server stderr was never drained</h3>
+
+<p><code>standardError</code> was piped but only read on a startup failure. llama-server logs every</p>
+<p>request there, so on a long file transcription the 64 KB pipe buffer fills and the</p>
+<p>server blocks in <code>write()</code>. Now drained continuously, keeping an 8 KB tail for crash</p>
+<p>diagnostics.</p>
+
+<p><strong>Note:</strong> <code>GGML_BACKEND_PATH</code> is still deliberately unset. It *adds* to whatever the</p>
+<p>directory scan already found, so on a machine with homebrew ggml installed, naming our</p>
+<p>plugin registers MTL0 twice, llama splits the model across two identical devices and</p>
+<p>generation collapses to 22 tok/s (vs 96 with a single device).</p>]]></description>
             <enclosure
-                url="https://gendalf-warden.github.io/voiceink/VoiceInk-0.5.015.dmg"
-                length="12989748"
+                url="https://gendalf-warden.github.io/voiceink/VoiceInk-0.5.016.dmg"
+                length="12991924"
                 type="application/octet-stream"
-                sparkle:edSignature="PaQYs7GZUJ69r4Lfu+DktLm1Kfbqy++GbUJa1S+iD+/9w9snCLCr9KWMgZojCqj4U0q/lkfofhTTxt9JSPIzAw==" />
+                sparkle:edSignature="PRzqpBSKX7XJb5PGXhXFNGBOW9N9fAIAo5Hvxd/TeKGgrL0ogkQz+LBylYcIakj7Yg4M08qRzdUvLYrFgsvRAQ==" />
         </item>
     </channel>
 </rss>
