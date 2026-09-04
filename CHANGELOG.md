@@ -5,6 +5,36 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+## [0.5.016] - 2026-09-04
+
+### Fixed — LLM post-processing ran entirely on CPU (Metal backend never loaded)
+
+A 1h47m file took 27:14 (3.9x realtime). Whisper finished all 215 chunks in ~5 min
+(~21x realtime); the remaining ~22 min was the LLM stage alone.
+
+**Cause:** `libggml-metal.so` was bundled next to `llama-server` and never loaded.
+ggml's directory scan selects a plugin by its exported `ggml_backend_score` symbol —
+the `libggml-cpu-apple_*.so` variants export one, `libggml-metal.so` does not, so
+Metal scored 0 and was silently skipped. The server started normally with only the CPU
+backend, no error and no warning, which made `-ngl 99` a no-op: the whole 3B model ran
+on 4 CPU threads. Regression introduced in 0.5.012, when `GGML_BACKEND_PATH` was
+dropped to fix a *different* failure ("no backends are loaded" — that env var was being
+set to a directory, and this ggml version dlopen's a single file).
+
+**Fix:** `LlamaClient` sets `GGML_BACKEND_PATH` to the Metal plugin's exact *file* path
+(the directory scan still supplies the CPU backend). Skipped when the plugin is absent
+(dev mode / homebrew llama-server), with a log line. Startup now logs `Metal backend
+enabled: <path>`.
+
+**Measured on M3 Max, qwen2.5-3b Q4_K_M, one 30s chunk:**
+
+| | prompt eval | generation | per request |
+|---|---|---|---|
+| Before (CPU) | 58 tok/s | 31 tok/s | 9.69 s |
+| After (Metal) | 824 tok/s | 88 tok/s | 1.72 s |
+
+Projected for the same 1h47m file: ~27 min → ~9 min (3.9x → ~12x realtime).
+
 ## [0.5.015] - 2026-06-29
 
 ### Fixed — low-RAM file transcription hang (Katya's M2 8 GB)

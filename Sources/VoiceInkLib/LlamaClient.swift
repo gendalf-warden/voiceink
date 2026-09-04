@@ -42,13 +42,34 @@ public class LlamaClient: LLMProcessor {
             "-ngl", "99",        // offload all layers to GPU
             "-t", "4",
         ]
-        // ggml (0.9.11+) discovers backend plugins (.so) by searching the directory
-        // that contains llama-server (Resources/), where build-app.sh now places
-        // them. We deliberately do NOT set GGML_BACKEND_PATH: in this ggml version
-        // it dlopen's a single explicit file, not a directory, so pointing it at a
-        // folder silently loaded nothing on machines without homebrew →
-        // "no backends are loaded". See CLAUDE.md "Решённые баги".
-        process.environment = ProcessInfo.processInfo.environment
+        // ggml (0.9.11+) discovers backend plugins (.so) by scanning the directory
+        // that contains llama-server (Resources/), where build-app.sh places them.
+        // That scan picks a backend by its exported `ggml_backend_score`, and it
+        // only ever found the CPU backend: `libggml-cpu-apple_*.so` export a score,
+        // `libggml-metal.so` does NOT, so Metal scored 0 and was silently skipped.
+        // The server still started (CPU backend loaded, no error), so `-ngl 99`
+        // above was a no-op and the whole LLM ran on 4 CPU threads — measured on an
+        // M3 Max at 58 tok/s prompt eval + 31 tok/s generation, vs 824 / 88 tok/s
+        // once Metal is loaded (5.6x per request end to end).
+        //
+        // GGML_BACKEND_PATH dlopen's ONE explicit FILE (not a directory — pointing
+        // it at a folder is what silently loaded nothing before 0.5.012, see
+        // CLAUDE.md "Решённые баги"), so name the Metal plugin exactly. The dir
+        // scan still supplies the CPU backend, so this only adds Metal.
+        var env = ProcessInfo.processInfo.environment
+        let metalBackend = URL(fileURLWithPath: serverPath)
+            .deletingLastPathComponent()
+            .appendingPathComponent("libggml-metal.so")
+            .path
+        if FileManager.default.fileExists(atPath: metalBackend) {
+            env["GGML_BACKEND_PATH"] = metalBackend
+            log("Metal backend enabled: \(metalBackend)", tag: "Llama")
+        } else {
+            // Dev mode / homebrew llama-server: no bundled plugin, leave discovery
+            // to ggml's own (working) homebrew Cellar path.
+            log("Metal backend plugin not found next to llama-server — LLM will run on CPU", tag: "Llama")
+        }
+        process.environment = env
 
         let stderrPipe = Pipe()
         process.standardOutput = FileHandle.nullDevice
