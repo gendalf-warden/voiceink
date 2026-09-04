@@ -12,8 +12,9 @@ public class LlamaClient: LLMProcessor {
     /// Tail of the server's stderr, drained continuously (see `drainStderr`).
     private var stderrTail = ""
     private let stderrLock = NSLock()
-    /// Set once we have seen ggml's backend-registration lines, so the check runs once.
-    private var backendsReported = false
+    /// Every `load_backend:` line seen so far. Collected across stderr chunks and
+    /// reported once the server is up — ggml does not emit them in a single write.
+    private var backendLines: [String] = []
 
     public init(serverPath: String, modelPath: String) {
         self.serverPath = serverPath
@@ -48,17 +49,34 @@ public class LlamaClient: LLMProcessor {
             "-ngl", "99",        // offload all layers to GPU
             "-t", "4",
         ]
-        // ggml (0.9.11+) discovers backend plugins (.so) by scanning the directory
-        // that contains llama-server (Resources/), where build-app.sh places them.
-        // We deliberately do NOT set GGML_BACKEND_PATH: it dlopen's one explicit
-        // FILE, and it *adds* to whatever the scan already found. On a machine with
-        // homebrew ggml installed the scan loads Cellar's libggml-metal.so, so
-        // naming ours too registers MTL0 TWICE — llama then splits the model across
-        // two identical devices and generation collapses (measured on an M3 Max:
-        // 22 tok/s duplicated vs 96 tok/s with a single device). Pointing the same
-        // variable at a *directory* is what silently loaded nothing before 0.5.012.
-        // See CLAUDE.md "Решённые баги".
-        process.environment = ProcessInfo.processInfo.environment
+        // ggml scans llama-server's own directory (Resources/) for backend plugins,
+        // but that scan only reliably finds the CPU backend: it ranks candidates by
+        // their exported `ggml_backend_score`, which `libggml-cpu-apple_*.so` export
+        // and `libggml-metal.so` does not. Metal scores 0 and is skipped, silently —
+        // llama-server then prints "no usable GPU found", ignores `-ngl 99` above and
+        // decodes every token on the CPU. That is ~4x slower per request and is what
+        // made file post-processing the bottleneck through 0.5.012–0.5.016.
+        //
+        // So name the Metal plugin explicitly. GGML_BACKEND_PATH dlopen's one exact
+        // FILE (pointing it at a *directory* is what silently loaded nothing before
+        // 0.5.012 — see CLAUDE.md "Решённые баги") and is not silent about failures,
+        // unlike the scan.
+        //
+        // Caveat worth knowing: this ADDS to whatever the scan already loaded. On a
+        // machine that also has homebrew ggml, the scan can pick up Cellar's Metal
+        // plugin too, and then MTL0 is registered twice — llama splits the model
+        // across two identical devices and generation collapses to ~22 tok/s, worse
+        // than CPU. `reportBackends` warns when it sees that, since it is invisible
+        // otherwise.
+        var env = ProcessInfo.processInfo.environment
+        let metalBackend = URL(fileURLWithPath: serverPath)
+            .deletingLastPathComponent()
+            .appendingPathComponent("libggml-metal.so")
+            .path
+        if FileManager.default.fileExists(atPath: metalBackend) {
+            env["GGML_BACKEND_PATH"] = metalBackend
+        }
+        process.environment = env
 
         let stderrPipe = Pipe()
         process.standardOutput = FileHandle.nullDevice
@@ -74,6 +92,8 @@ public class LlamaClient: LLMProcessor {
         // On low-memory systems give more time for model loading
         let maxAttempts = Config.systemRAMGB < 16 ? 120 : 60  // 60s or 30s
         isServerRunning = waitForServer(maxAttempts: maxAttempts)
+
+        reportBackends()
 
         if !isServerRunning {
             // Log stderr to help diagnose
@@ -113,28 +133,49 @@ public class LlamaClient: LLMProcessor {
             self.stderrTail = String((self.stderrTail + chunk).suffix(8192))
             self.stderrLock.unlock()
 
-            self.reportBackends(in: chunk)
+            self.collectBackendLines(in: chunk)
         }
     }
 
-    /// Log the backends ggml registered, and warn when the GPU one is missing.
-    private func reportBackends(in chunk: String) {
-        let lines = chunk.components(separatedBy: "\n").filter { $0.contains("load_backend:") }
+    /// Accumulate ggml's `load_backend:` lines as they arrive.
+    ///
+    /// These do NOT all land in one stderr chunk: ggml registers the scanned
+    /// backends first, then the one named by GGML_BACKEND_PATH, and the writes are
+    /// separate. Reporting on the first chunk that mentions `load_backend:` sees
+    /// only the CPU backend and wrongly concludes Metal is missing — which is
+    /// exactly what 0.5.017 did before this was fixed.
+    private func collectBackendLines(in chunk: String) {
+        let found = chunk
+            .components(separatedBy: "\n")
+            .filter { $0.contains("load_backend:") }
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+        guard !found.isEmpty else { return }
+        stderrLock.lock()
+        backendLines.append(contentsOf: found)
+        stderrLock.unlock()
+    }
+
+    /// Log which compute backends registered, once the server is up and all of
+    /// ggml's registration output has been written.
+    private func reportBackends() {
+        stderrLock.lock()
+        let lines = backendLines
+        stderrLock.unlock()
         guard !lines.isEmpty else { return }
 
-        stderrLock.lock()
-        let alreadyReported = backendsReported
-        backendsReported = true
-        stderrLock.unlock()
-        guard !alreadyReported else { return }
-
         for line in lines {
-            log("ggml \(line.trimmingCharacters(in: .whitespaces))", tag: "Llama")
+            log("ggml \(line)", tag: "Llama")
         }
         // ggml names the Metal backend "MTL". Without it every token is decoded on
-        // the CPU — roughly 4x slower per request on Apple silicon.
-        if !lines.contains(where: { $0.contains("MTL") }) {
-            log("WARNING: no Metal backend registered — LLM is running on CPU (expect ~4x slower post-processing)", tag: "Llama")
+        // the CPU — roughly 6x slower per request on Apple silicon.
+        let metalLines = lines.filter { $0.contains("MTL") }
+        if metalLines.isEmpty {
+            log("WARNING: no Metal backend registered — LLM is running on CPU (expect ~6x slower post-processing)", tag: "Llama")
+        } else if metalLines.count > 1 {
+            // Two Metal plugins registered (ours plus one the directory scan found,
+            // typically a homebrew ggml install). llama treats them as two separate
+            // devices and splits the model across both — slower than plain CPU.
+            log("WARNING: \(metalLines.count) Metal backends registered — llama will split the model across duplicate devices (expect ~4x slower). Another ggml install is on this machine.", tag: "Llama")
         }
     }
 
@@ -152,7 +193,7 @@ public class LlamaClient: LLMProcessor {
         serverProcess?.terminate()
         serverProcess = nil
         stderrLock.lock()
-        backendsReported = false
+        backendLines.removeAll()
         stderrLock.unlock()
         isServerRunning = false
         log("LLM server stopped", tag: "Llama")

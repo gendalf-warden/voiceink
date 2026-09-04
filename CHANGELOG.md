@@ -5,6 +5,49 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+## [0.5.017] - 2026-09-04
+
+### Fixed — Metal backend, for real this time
+
+0.5.016 claimed to fix this and did not. The `WARNING: no Metal backend registered`
+line that 0.5.016 added is what caught it: on the first 0.5.016 run the LLM was still
+decoding on the CPU, and a 1h45m file came out at 5.3x realtime instead of the
+projected 12x.
+
+**Cause:** ggml's directory scan ranks backend plugins by their exported
+`ggml_backend_score`. `libggml-cpu-apple_*.so` export one; `libggml-metal.so` does not,
+so Metal scores 0 and the scan skips it — silently. llama-server then prints "no usable
+GPU found", ignores `-ngl 99` and runs the 3B model on 4 CPU threads. The 0.5.016
+verification was wrong: it ran the *dev* bundle under `sandbox-exec`, a combination that
+happened to load Metal, and did not reproduce against the shipped release bundle.
+
+**Fix:** `LlamaClient` sets `GGML_BACKEND_PATH` to the Metal plugin's exact file path.
+Unlike the scan, that path is explicit and not silent about failures. Verified from the
+app's own log, not a shell approximation.
+
+The backend report itself had to be fixed too: ggml does not write its
+`load_backend:` lines in one go — the scanned backends come first, the one named by
+`GGML_BACKEND_PATH` after — so reporting on the first stderr chunk saw only the CPU
+backend and printed the "no Metal backend" warning even when Metal was loaded and the
+LLM was running at full speed. The lines are now accumulated and reported once the
+server is up.
+
+`reportBackends` also warns when *two* Metal backends register — that happens when
+another ggml install (homebrew) is on the machine, and llama then splits the model
+across duplicate devices and drops to ~22 tok/s, worse than CPU.
+
+**Measured end to end** (real pipeline: 30s chunks, concurrency 2, ASR then LLM):
+
+| audio | ASR | LLM | total | realtime |
+|---|---|---|---|---|
+| 1 min | 1.9 s | 3.0 s | 5.0 s | 12.0x |
+| 5 min | 7.2 s | 10.9 s | 18.5 s | 16.2x |
+| 15 min | 20.9 s | 29.5 s | 51.4 s | 17.5x |
+
+Same 5-min file with the LLM on CPU: 72.0 s for the LLM stage, 79.7 s total, 3.76x.
+Scaling is linear with length — the earlier slowness was entirely the CPU fallback,
+not chunk-count degradation.
+
 ## [0.5.016] - 2026-09-04
 
 ### Fixed — LLM post-processing ran entirely on CPU (Metal backend never registered)
