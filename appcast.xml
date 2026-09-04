@@ -6,52 +6,57 @@
         <description>VoiceInk macOS dictation app — release feed</description>
         <language>en</language>
         <item>
-            <title>Version 0.5.016</title>
-            <pubDate>Fri, 04 Sep 2026 06:51:04 +0000</pubDate>
-            <sparkle:version>0.5.016</sparkle:version>
-            <sparkle:shortVersionString>0.5.016</sparkle:shortVersionString>
+            <title>Version 0.5.017</title>
+            <pubDate>Fri, 04 Sep 2026 07:59:12 +0000</pubDate>
+            <sparkle:version>0.5.017</sparkle:version>
+            <sparkle:shortVersionString>0.5.017</sparkle:shortVersionString>
             <sparkle:minimumSystemVersion>13.0</sparkle:minimumSystemVersion>
             <description><![CDATA[
-<h3>Fixed — LLM post-processing ran entirely on CPU (Metal backend never registered)</h3>
+<h3>Fixed — Metal backend, for real this time</h3>
 
-<p>A 1h47m file took 27:14 (3.9x realtime). Whisper finished all 215 chunks in ~5 min</p>
-<p>(~21x realtime); the remaining ~22 min was the LLM stage alone.</p>
+<p>0.5.016 claimed to fix this and did not. The <code>WARNING: no Metal backend registered</code></p>
+<p>line that 0.5.016 added is what caught it: on the first 0.5.016 run the LLM was still</p>
+<p>decoding on the CPU, and a 1h45m file came out at 5.3x realtime instead of the</p>
+<p>projected 12x.</p>
 
-<p><strong>Cause:</strong> the <code>libggml-metal.so</code> shipped in the 0.5.012–0.5.015 bundles was never</p>
-<p>loaded. The server started normally on the CPU backend alone — no error, no warning —</p>
-<p>which made <code>-ngl 99</code> a no-op and ran the whole 3B model on 4 CPU threads. Measured on</p>
-<p>an M3 Max: 58 tok/s prompt eval + 31 tok/s generation, 9.69 s for one 30s chunk.</p>
+<p><strong>Cause:</strong> ggml&#x27;s directory scan ranks backend plugins by their exported</p>
+<p><code>ggml_backend_score</code>. <code>libggml-cpu-apple_*.so</code> export one; <code>libggml-metal.so</code> does not,</p>
+<p>so Metal scores 0 and the scan skips it — silently. llama-server then prints &quot;no usable</p>
+<p>GPU found&quot;, ignores <code>-ngl 99</code> and runs the 3B model on 4 CPU threads. The 0.5.016</p>
+<p>verification was wrong: it ran the *dev* bundle under <code>sandbox-exec</code>, a combination that</p>
+<p>happened to load Metal, and did not reproduce against the shipped release bundle.</p>
 
-<p><strong>Fix:</strong> rebuilding the bundle against the current ggml 0.9.11 resolves it — the</p>
-<p>refreshed loader finds <code>libggml-metal.so</code> next to <code>llama-server</code> by name. Verified on a</p>
-<p>simulated clean machine (homebrew ggml denied): all three backends load from</p>
-<p><code>Contents/Resources/</code>, 1200 tok/s prompt eval + 96 tok/s generation, <strong>1.47 s</strong> per</p>
-<p>chunk — 6.6x faster than before.</p>
+<p><strong>Fix:</strong> <code>LlamaClient</code> sets <code>GGML_BACKEND_PATH</code> to the Metal plugin&#x27;s exact file path.</p>
+<p>Unlike the scan, that path is explicit and not silent about failures. Verified from the</p>
+<p>app&#x27;s own log, not a shell approximation.</p>
 
-<p>Projected for the same 1h47m file: ~27 min → ~9 min (3.9x → ~12x realtime).</p>
+<p>The backend report itself had to be fixed too: ggml does not write its</p>
+<p><code>load_backend:</code> lines in one go — the scanned backends come first, the one named by</p>
+<p><code>GGML_BACKEND_PATH</code> after — so reporting on the first stderr chunk saw only the CPU</p>
+<p>backend and printed the &quot;no Metal backend&quot; warning even when Metal was loaded and the</p>
+<p>LLM was running at full speed. The lines are now accumulated and reported once the</p>
+<p>server is up.</p>
 
-<h3>Added — backend diagnostics for llama-server</h3>
+<p><code>reportBackends</code> also warns when *two* Metal backends register — that happens when</p>
+<p>another ggml install (homebrew) is on the machine, and llama then splits the model</p>
+<p>across duplicate devices and drops to ~22 tok/s, worse than CPU.</p>
 
-<p><code>LlamaClient</code> now logs ggml&#x27;s <code>load_backend:</code> lines at startup and warns explicitly</p>
-<p>when no Metal backend registered. Nothing reported the degraded state above, which is</p>
-<p>why it survived four releases.</p>
+<p><strong>Measured end to end</strong> (real pipeline: 30s chunks, concurrency 2, ASR then LLM):</p>
 
-<h3>Fixed — llama-server stderr was never drained</h3>
+<p>| audio | ASR | LLM | total | realtime |</p>
+<p>|---|---|---|---|---|</p>
+<p>| 1 min | 1.9 s | 3.0 s | 5.0 s | 12.0x |</p>
+<p>| 5 min | 7.2 s | 10.9 s | 18.5 s | 16.2x |</p>
+<p>| 15 min | 20.9 s | 29.5 s | 51.4 s | 17.5x |</p>
 
-<p><code>standardError</code> was piped but only read on a startup failure. llama-server logs every</p>
-<p>request there, so on a long file transcription the 64 KB pipe buffer fills and the</p>
-<p>server blocks in <code>write()</code>. Now drained continuously, keeping an 8 KB tail for crash</p>
-<p>diagnostics.</p>
-
-<p><strong>Note:</strong> <code>GGML_BACKEND_PATH</code> is still deliberately unset. It *adds* to whatever the</p>
-<p>directory scan already found, so on a machine with homebrew ggml installed, naming our</p>
-<p>plugin registers MTL0 twice, llama splits the model across two identical devices and</p>
-<p>generation collapses to 22 tok/s (vs 96 with a single device).</p>]]></description>
+<p>Same 5-min file with the LLM on CPU: 72.0 s for the LLM stage, 79.7 s total, 3.76x.</p>
+<p>Scaling is linear with length — the earlier slowness was entirely the CPU fallback,</p>
+<p>not chunk-count degradation.</p>]]></description>
             <enclosure
-                url="https://gendalf-warden.github.io/voiceink/VoiceInk-0.5.016.dmg"
-                length="12991924"
+                url="https://gendalf-warden.github.io/voiceink/VoiceInk-0.5.017.dmg"
+                length="12992445"
                 type="application/octet-stream"
-                sparkle:edSignature="PRzqpBSKX7XJb5PGXhXFNGBOW9N9fAIAo5Hvxd/TeKGgrL0ogkQz+LBylYcIakj7Yg4M08qRzdUvLYrFgsvRAQ==" />
+                sparkle:edSignature="XJ1jDsHq1bWY3nuJPWms0WXF0pVTgSB2ehXbHOTZ/IF2Me4oEfjFqwWRuEgtXwIBc+8jRrkMHyaV0FtnBDBmAA==" />
         </item>
     </channel>
 </rss>
