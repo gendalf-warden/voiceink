@@ -7,33 +7,41 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [0.5.016] - 2026-09-04
 
-### Fixed — LLM post-processing ran entirely on CPU (Metal backend never loaded)
+### Fixed — LLM post-processing ran entirely on CPU (Metal backend never registered)
 
 A 1h47m file took 27:14 (3.9x realtime). Whisper finished all 215 chunks in ~5 min
 (~21x realtime); the remaining ~22 min was the LLM stage alone.
 
-**Cause:** `libggml-metal.so` was bundled next to `llama-server` and never loaded.
-ggml's directory scan selects a plugin by its exported `ggml_backend_score` symbol —
-the `libggml-cpu-apple_*.so` variants export one, `libggml-metal.so` does not, so
-Metal scored 0 and was silently skipped. The server started normally with only the CPU
-backend, no error and no warning, which made `-ngl 99` a no-op: the whole 3B model ran
-on 4 CPU threads. Regression introduced in 0.5.012, when `GGML_BACKEND_PATH` was
-dropped to fix a *different* failure ("no backends are loaded" — that env var was being
-set to a directory, and this ggml version dlopen's a single file).
+**Cause:** the `libggml-metal.so` shipped in the 0.5.012–0.5.015 bundles was never
+loaded. The server started normally on the CPU backend alone — no error, no warning —
+which made `-ngl 99` a no-op and ran the whole 3B model on 4 CPU threads. Measured on
+an M3 Max: 58 tok/s prompt eval + 31 tok/s generation, 9.69 s for one 30s chunk.
 
-**Fix:** `LlamaClient` sets `GGML_BACKEND_PATH` to the Metal plugin's exact *file* path
-(the directory scan still supplies the CPU backend). Skipped when the plugin is absent
-(dev mode / homebrew llama-server), with a log line. Startup now logs `Metal backend
-enabled: <path>`.
-
-**Measured on M3 Max, qwen2.5-3b Q4_K_M, one 30s chunk:**
-
-| | prompt eval | generation | per request |
-|---|---|---|---|
-| Before (CPU) | 58 tok/s | 31 tok/s | 9.69 s |
-| After (Metal) | 824 tok/s | 88 tok/s | 1.72 s |
+**Fix:** rebuilding the bundle against the current ggml 0.9.11 resolves it — the
+refreshed loader finds `libggml-metal.so` next to `llama-server` by name. Verified on a
+simulated clean machine (homebrew ggml denied): all three backends load from
+`Contents/Resources/`, 1200 tok/s prompt eval + 96 tok/s generation, **1.47 s** per
+chunk — 6.6x faster than before.
 
 Projected for the same 1h47m file: ~27 min → ~9 min (3.9x → ~12x realtime).
+
+### Added — backend diagnostics for llama-server
+
+`LlamaClient` now logs ggml's `load_backend:` lines at startup and warns explicitly
+when no Metal backend registered. Nothing reported the degraded state above, which is
+why it survived four releases.
+
+### Fixed — llama-server stderr was never drained
+
+`standardError` was piped but only read on a startup failure. llama-server logs every
+request there, so on a long file transcription the 64 KB pipe buffer fills and the
+server blocks in `write()`. Now drained continuously, keeping an 8 KB tail for crash
+diagnostics.
+
+**Note:** `GGML_BACKEND_PATH` is still deliberately unset. It *adds* to whatever the
+directory scan already found, so on a machine with homebrew ggml installed, naming our
+plugin registers MTL0 twice, llama splits the model across two identical devices and
+generation collapses to 22 tok/s (vs 96 with a single device).
 
 ## [0.5.015] - 2026-06-29
 

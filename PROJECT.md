@@ -310,6 +310,22 @@ Whisper-server залипает в `__ggml_metal_rsets_init_block_invoke` retry-
 - **8. Откатить `-nfa` или сделать opt-in** — флаг `-nfa` на ≤8ГБ добавлен из гипотезы про flash-attention. После анализа stack'а ggml-metal на 36ГБ deadlock происходит и БЕЗ FA — значит FA не корень. Опции: убрать совсем (вернуть default), сделать opt-in в Settings, или оставить как одну из защит для 8ГБ (профит ~10% RAM на VRAM). Решение по результатам теста watchdog'а.
 - **9. Обновить bundled whisper.cpp/ggml до latest** — текущая ggml 0.9.6, whisper.cpp v1.8.3+156. Проверить changelog upstream на упоминание `ggml_metal_rsets` или связанных Metal-init фиксов. Это правильный долгосрочный фикс (а не обходные watchdog'и). Риски: 200+ коммитов в ggml, пересобрать `lib/` + `lib-llama/` в бандле, регрессировать всё. См. также Фаза 6 п.14.
 
+#### 4.Y — LLM: переиспользовать префикс системного промпта (приоритет: средний)
+После фикса Metal (0.5.016) один чанк = 1.72с на M3 Max, из них **0.42с — prompt eval
+343 токенов**, и `prompt_tokens_details.cached_tokens` в ответе всегда `0`. Системный
+промпт (`PostProcessingMode.smartPrompt`, ~290 токенов) постоянен для всех чанков, но
+переоценивается для каждого — на 215-чанковом файле это ~90с чистых потерь (~25% LLM-стадии).
+
+Причина: llama-server раздаёт запросы по слотам (`n_parallel = auto = 4`), KV-кэш префикса
+живёт в слоте, а слот на каждый запрос выбирается по LRU — общий префикс не переиспользуется
+между чанками стабильно. Что попробовать:
+- `--cache-reuse N` / prompt-cache флаги текущего llama-server (проверить `--help`, версия ggml 0.9.11)
+- явный `"cache_prompt": true` в теле запроса `/v1/chat/completions` (`LlamaClient.process`)
+- прибить `-np 2` к нашей реальной concurrency (`FileTranscriptionManager.concurrency = 2`),
+  чтобы чанки стабильно попадали в те же два слота вместо ротации по четырём
+Замерять по `cached_tokens` в ответе и `prompt eval time` в stderr — цель довести
+prompt eval до ~50 токенов (только сам текст чанка).
+
 ### Фаза 5 — Качество транскрипции
 6. ~~**Словарь замен**~~ ✅ — TextReplacer + ReplacementsWindowController с live search, edit-on-click, нативные ±  кнопки. Применяется после Whisper, до LLM. Меню: Replacements… (Cmd+R)
 7. ~~**Режимы пост-обработки**~~ ✅ — `PostProcessingMode` enum (off/punctuation/grammar/list/translate). Отдельные режимы для диктовки и файлов. Submenu в menu bar + popups в Settings. Hallucination guards (3× length, script) skip для translate. Backward-compat: старый `punctuationEnabled` → `.punctuation`/`.off`
