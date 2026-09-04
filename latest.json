@@ -1,12 +1,12 @@
 {
-    "version": "0.5.016",
-    "tag": "v0.5.016",
-    "released": "2026-09-04T06:50:46Z",
+    "version": "0.5.017",
+    "tag": "v0.5.017",
+    "released": "2026-09-04T07:58:50Z",
     "min_macos": "13.0",
     "dmg": {
-        "url": "https://gendalf-warden.github.io/voiceink/VoiceInk-0.5.016.dmg",
-        "size": 12991924,
-        "sha256": "4af3c3a4df3fe630af139fdcaf0bd17b74161f3279f8a77d32a54a7fa2468ffa"
+        "url": "https://gendalf-warden.github.io/voiceink/VoiceInk-0.5.017.dmg",
+        "size": 12992445,
+        "sha256": "1790c923ff0cc4c546f221aea0d8f0a232421ee2b0f165e39aba5ba557a19945"
     },
     "release_notes_url": "https://gendalf-warden.github.io/voiceink/changelog.html"
 }
