@@ -28,6 +28,11 @@ re-transcribed with English forced — turning the whole transcript into English
 - `Transcriber.detectLanguage` now returns whisper's language probability
   (replaces `transcribeDetectLanguage`).
 
+**Verified in the app** (dev build, the reported 45-min file): chunk 0 → en p=0.58
+ignored, chunks 1–2 → ru p=1.00 → `ru`. Only chunk 0 (the silent opening) was flagged:
+forced to Russian, no speech found, dropped. Done in 268.7 s vs 393 s for the broken run,
+which had transcribed ~90 chunks twice.
+
 ### Fixed — closed transcriptions kept running
 Closing the result window didn't stop its run: it kept transcribing in the background, so
 retrying a file stacked a second full run on the same whisper-server. Closing the window

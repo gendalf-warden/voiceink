@@ -38,7 +38,7 @@ open VoiceInk.app        # запуск бандла
 
 - **Меню**: «Check for Updates…» в menu bar → дёргает `SPUStandardUpdaterController.checkForUpdates(_:)`.
 - **Конфиг** в Info.plist (генерируется `build-app.sh`):
-  - `SUFeedURL` = `https://github.com/gendalf-warden/voiceink/releases/latest/download/appcast.xml`
+  - `SUFeedURL` = `appcast.xml` на GitHub Pages проекта (ветка `gh-pages`; точный URL — в `build-app.sh`). С 0.5.008 это единственный источник апдейтов
   - `SUPublicEDKey` = base64 публичный ed25519 ключ. Сейчас `h4npNcO5Ft60v0dq3Nxs/un8eRGmdxhjhkfi0MKos3s=`. Если поменять — все existing-installations перестанут получать апдейты до ручной переустановки. При компрометации меняем + публикуем новый Sparkle-enabled релиз вручную всем.
   - `SUEnableAutomaticChecks` = `false` (только manual check, по согласованию с Димой)
 - **Приватный ключ**: macOS Keychain, account `Sparkle-VoiceInk-EdDSA`, никогда не покидает Keychain кроме `./scripts/sparkle-generate-keys.sh export` для бэкапа.
@@ -46,16 +46,16 @@ open VoiceInk.app        # запуск бандла
 - **Скрипты**:
   - `./scripts/sparkle-generate-keys.sh` — one-time генерация / import / export ключей
   - `./scripts/sparkle-sign-dmg.sh path/to/DMG` — печатает `sparkle:edSignature="..." length="..."` для appcast.xml
-- **Релиз**: `./scripts/release.sh` теперь генерирует и публикует `appcast.xml` (помимо `latest.json`) в GitHub Release.
+- **Релиз**: `./scripts/release.sh` публикует DMG + `appcast.xml` (EdDSA-подпись) + `latest.json` + лендинг в ветку `gh-pages` (GitHub Pages) и ждёт сборку Pages. GitHub Releases используются только для моделей (тег `models-v1`, их качает ModelManager).
 - **Первая Sparkle-сборка**: 0.5.002. Пользователи на pre-0.5.002 версиях НЕ могут авто-апдейтиться — должны вручную скачать 0.5.002 первый раз.
 
 ## Структура
 
 - `Sources/VoiceInk/main.swift` — entry point
-- `Sources/VoiceInkLib/` — вся логика (22 файла)
+- `Sources/VoiceInkLib/` — вся логика (29 файлов)
   - `AppDelegate.swift` — оркестратор, pipeline, state machine, first-run wizard → splash при старте
-  - `Transcriber.swift` — whisper-server subprocess (:8178) + HTTP client, configurable timeout
-  - `LlamaClient.swift` — bundled llama-server subprocess (:8179) + /v1/chat/completions, GGML_BACKEND_PATH, stderr capture
+  - `Transcriber.swift` — whisper-server subprocess (:8178) + HTTP client, configurable timeout, watchdog / proactive restart. `detectLanguage` (verbose_json + `detected_language_probability`); решения о языке файла: `resolveFileLanguage`, `shouldForceExpectedLanguage`; фильтры галлюцинаций
+  - `LlamaClient.swift` — bundled llama-server subprocess (:8179) + /v1/chat/completions. `GGML_BACKEND_PATH` = точный путь к `libggml-metal.so` (0.5.017); stderr дренируется непрерывно; `reportBackends` логирует загруженные ggml-бэкенды и предупреждает «нет Metal» / «Metal дважды»
   - `OllamaClient.swift` — Ollama fallback, generate API (не chat)
   - `HotkeyManager.swift` — CGEventTap, Fn-only (300ms порог), auto-retry при отсутствии Accessibility
   - `Config.swift` — Codable, auto-detect paths, bundle-aware, punctuation toggle, Fn default hotkey
@@ -76,9 +76,16 @@ open VoiceInk.app        # запуск бандла
   - `TextReplacer.swift` — user-defined word replacements (word-boundary regex, case-insensitive)
   - `ReplacementsWindowController.swift` — окно редактора словаря замен с live search
   - `UpdateController.swift` — обёртка над Sparkle `SPUStandardUpdaterController`. Метод `checkForUpdates()` вызывается из menu bar. Конфиг в Info.plist (SUFeedURL, SUPublicEDKey, SUEnableAutomaticChecks=false). Логирует lifecycle через `SPUUpdaterDelegate`
+  - `ProcessHygiene.swift` — при старте убивает orphan whisper/llama-server: exact-match по пути нашего бинаря + path-verified порт (0.5.008, ужесточено в 0.5.014)
+  - `ModelManager.swift` — первый запуск: скачивание моделей из GitHub release `models-v1`, SHA-256 pinned, fail-closed при отсутствии хэша
+  - `ModelDownloadWindowController.swift` — окно прогресса загрузки моделей (показывается до splash)
+  - `PostProcessingMode.swift` — enum режимов (off / smart=`"punctuation"` / translate) + system prompts; протокол `LLMProcessor` (Llama/Ollama, mock в тестах)
+  - `PostProcessingPipeline.swift` — stateless применение режима к тексту через `LLMProcessor` с guard'ами (3× length, script)
+  - `ConfigChangeEffects.swift` — чистое описание side effects при смене конфига (тестируется без AppKit)
 - `Sources/UIPreview/main.swift` — fast UI iteration harness (swift run UIPreview)
-- `Tests/VoiceInkTests/` — юнит-тесты (73 теста)
-  - `KeyMapTests.swift`, `AppStateTests.swift`, `ConfigTests.swift`, `StringExtensionsTests.swift`, `AudioConverterTests.swift`, `TranscriberTests.swift`, `TextReplacerTests.swift`
+- `Tests/VoiceInkTests/` — 140 юнит-тестов + opt-in e2e (по умолчанию skipped)
+  - `KeyMapTests`, `AppStateTests`, `ConfigTests`, `ConfigChangeEffectsTests`, `StringExtensionsTests`, `AudioConverterTests`, `TranscriberTests`, `TextReplacerTests`, `TextInserterTests`, `ProcessHygieneTests`, `PostProcessingModeTests`, `PostProcessingPipelineSmokeTests`
+  - `FileLanguageE2ETests` — opt-in: реальный файл через продовый путь, запускается только с `VOICEINK_E2E_LANG_FILE`
 - `scripts/pre-merge-check.sh` — валидация перед мержем (build + test + release build)
 - `CHANGELOG.md` — история изменений по версиям (Keep a Changelog)
 - `build-app.sh` — сборка .app бандла в /tmp (обход iCloud xattr), dylib bundling, DMG (release only)
@@ -108,7 +115,7 @@ open VoiceInk.app        # запуск бандла
 
 - **Репозиторий вне iCloud Drive** (2026-06): живёт в `/Users/dima/CLAUDE PROJECTS/VoiceInk`, бэкап = GitHub. Раньше был в iCloud — это плодило конфликт-копии (`… 2.app`, `… 2.dmg`, `… 2.png`) и угрожало целостности `.git`. Сборка бандла и DMG по-прежнему в /tmp (чистота codesign/hdiutil, изоляция .build). Если репо когда-либо снова окажется в iCloud — `com.apple.provenance`/`com.apple.FinderInfo` xattr ломают codesign/hdiutil
 - **Dylib bundling**: whisper и llama динамически слинкованы с разными версиями ggml. Whisper dylibs в `Resources/lib/`, llama dylibs в `Resources/lib-llama/` (раздельные директории, чтобы ggml версии не конфликтовали). Абсолютные homebrew пути перезаписываются на @rpath через install_name_tool
-- **GGML backend plugins**: llama-server загружает .so бэкенды (Metal, CPU, BLAS) динамически через `GGML_BACKEND_PATH`. Плагины + libomp.dylib в `lib-llama/`. LlamaClient.swift устанавливает env variable при запуске процесса
+- **GGML backend plugins**: `.so` бэкенды llama (Metal, CPU, BLAS) лежат в `Resources/` РЯДОМ с `llama-server`; их dylib-зависимости (`libggml-base`, `libomp`) — в `lib-llama/`. CPU-бэкенд находит скан директории ggml; Metal скан молча пропускает (нет экспорта `ggml_backend_score`), поэтому `LlamaClient` ставит `GGML_BACKEND_PATH` = точный путь к `libggml-metal.so`. Туда можно только ФАЙЛ (dlopen), не директорию. Если на машине есть homebrew ggml — Metal может зарегистрироваться дважды (~22 tok/s), `reportBackends` предупреждает. Проверять по логу приложения (строки `load_backend:`), не shell-аппроксимацией
 - **CoreML**: whisper использует `ggml-large-v3-turbo-encoder.mlmodelc` (1.2 GB) для GPU-ускорения
 - **Accessibility retry**: HotkeyManager пробует создать CGEventTap каждые 2с пока не получит разрешение — не требует перезапуска
 - **First-run wizard**: показывается если Microphone ИЛИ Accessibility не выданы (проверяет реальное состояние, не флаг). Floating window, временно опускается при запросе Accessibility чтобы системный диалог был виден
@@ -117,7 +124,7 @@ open VoiceInk.app        # запуск бандла
 - **LlamaClient robustness**: startServer() кидает ошибку если сервер не стартовал, waitForServer() проверяет что процесс жив, warmup() помечает сервер мёртвым при ошибке, stderr логируется при крэше
 - **File transcription**: поддержка mp3/wav/m4a/mp4/mov через AVFoundation (без ffmpeg), конвертация в 16kHz WAV, chunked (30с по тишине) + параллельный pipeline (concurrency=2, +2.1× скорость), streaming в окно
 - **Language filtering**: язык файла лочится только по уверенному консенсусу — `detectFileLanguage` пробует до 6 чанков (тихие пропускает), игнорирует вердикты с `detected_language_probability` < 0.8 или без речи, лочит язык если ≥2 уверенных пробы согласны (`Transcriber.resolveFileLanguage`), иначе не лочит. Чанк с другим скриптом сначала перепроверяется: whisper уверен в своём языке → оставляем (code-switch или ошибочный лок), неуверен → re-transcribe с forced expected (`shouldForceExpectedLanguage`) → drop если не помогло. НЕЛЬЗЯ лочить язык по одному первому чанку: тишина = «English p≈0.55» (баг 0.5.018). CJK-фильтр. Post-LLM script-check (ловит переводы qwen'а). Закрытие окна результата отменяет прогон (`onClose` → `Task.cancel`)
-- **Hallucination filters**: `Transcriber.removeHallucinations()` — "Продолжение следует...", lone "you", subtitle credits. Standalone-чанки целиком удаляются. 3× length guard в AppDelegate/FileTranscriptionManager
+- **Hallucination filters**: `Transcriber.removeHallucinations()` — "Продолжение следует...", subtitle credits, «спасибо за просмотр» (вырезаются и в хвосте текста); standalone-only фразы ("you", "thank you", "thanks", "bye", "спасибо" — только если это весь вывод); петли повторов одного токена ≥3× («click click click»). Тихие записи диктовки (пик < 0.01) дропаются до Whisper (`AudioRecorder.isSilent`). 3× length guard в AppDelegate/FileTranscriptionManager
 - **Smart punctuation split**: `config.punctuationEnabled` — для диктовки (on), `config.filePunctuationEnabled` — для файлов (off по умолчанию). Основано на quality-эксперименте: LLM иногда перефразирует и меняет слова
 - **LLM lazy lifecycle**: dictation=on → eager load на старте; dictation=off+files=on → lazy load на каждой файловой транскрипции, выгрузка после; обе off → не загружается. Helpers: `startLLMSync`/`ensureLLMReady`/`releaseLazyLLM`. FileTranscriptionManager использует callbacks `onLLMNeeded`/`onLLMRelease`
 - **Replacements**: `config.replacements: [String: String]` — пользовательский словарь замен. Применяется через `TextReplacer.apply()` после Whisper, до LLM. Word-boundary, case-insensitive search, verbatim replacement
@@ -133,7 +140,7 @@ open VoiceInk.app        # запуск бандла
 ### llama-server "no backends are loaded"
 **Причина**: ggml backend plugins (.so) загружаются динамически, а не через линковку. Хардкод-путь `/opt/homebrew/Cellar/ggml/...` в libggml.0.dylib не работает в бандле.
 
-**Фикс**: копирование .so + libomp.dylib в `lib-llama/`, установка `GGML_BACKEND_PATH` env variable в LlamaClient.swift.
+**Фикс**: копирование .so + libomp.dylib в `lib-llama/`, установка `GGML_BACKEND_PATH` env variable в LlamaClient.swift. *(Исторически: на чистых машинах эта схема не работала. Актуальная схема — записи 0.5.012 и 0.5.016–0.5.017 ниже.)*
 
 ### AudioConverter "Cannot create WAV writer"
 **Причина**: `AVAssetWriterInput(outputSettings: nil)` (passthrough) не поддерживается для `.wav` формата.
@@ -194,6 +201,22 @@ open VoiceInk.app        # запуск бандла
 
 **Верификация**: после сборки прогнать `<bundle>/Contents/Resources/llama-server --version` с временно убранным `/opt/homebrew/Cellar/ggml/*/libexec` (или на чистой машине) — в логе должно быть `load_backend: loaded ... from <bundle>/Contents/Resources/libggml-*.so`, НЕ из Cellar.
 
+### LLM пост-обработка шла на CPU — Metal backend не регистрировался (0.5.016–0.5.017)
+**Симптом**: файловая транскрипция упиралась в LLM-стадию (файл 1h47m → 27 мин, 3.9x realtime). llama-server молча стартовал только с CPU-бэкендом («no usable GPU found»), `-ngl 99` игнорировался.
+
+**Причина**: скан директории ggml ранжирует плагины по экспортируемому `ggml_backend_score`. У `libggml-cpu-apple_*.so` он есть, у `libggml-metal.so` — нет → Metal получает 0 и молча пропускается. 0.5.016 «чинил» это пересборкой и был проверен не на том бандле (dev под `sandbox-exec`).
+
+**Фикс (0.5.017)**: `LlamaClient` ставит `GGML_BACKEND_PATH` = точный путь к `libggml-metal.so` (файл, не директория). `reportBackends` собирает строки `load_backend:` (ggml пишет их в несколько приёмов) и предупреждает, если Metal нет или он зарегистрирован дважды. Плюс непрерывный drain stderr (раньше 64 KB буфер переполнялся и сервер вставал в `write()`). **Проверять по логу самого приложения на release-бандле**, не shell-аппроксимацией.
+
+### Русский файл транскрибировался на английском (0.5.018)
+**Симптом**: 45-мин русская запись встречи целиком на английском. Смена режима на «Перевод → русский» не помогала.
+
+**Причина**: язык файла определялся по ОДНОМУ первому чанку. Запись начиналась с ~30 с тишины → Whisper: «english», p≈0.55, текст «Thank you.» → `en` залочен как expected → каждый русский чанк проваливал script-check и перетранскрибировался с forced `en`, то есть по-английски. «Перевод» не помог, потому что был выставлен в «Диктовка:», а файлы идут по режиму «Файлы:».
+
+**Фикс (0.5.018)**: `FileTranscriptionManager.detectFileLanguage` — до 6 проб (тихие чанки пропускаются без инференса), вердикты с p < 0.8 или без речи игнорируются, язык лочится только при ≥2 согласных уверенных пробах (`Transcriber.resolveFileLanguage`), иначе без лока. Mismatch-чанк сначала перепроверяется: Whisper уверен в своём языке → оставляем как есть, иначе forced expected (`shouldForceExpectedLanguage`). **Нельзя лочить язык по одному чанку.** Заодно: закрытие окна результата отменяет прогон, новый файл отменяет идущий (раньше прогон продолжал в фоне, и при повторе два прогона грузили один whisper-server). Проверено в приложении на исходном файле: chunk 0 → en p=0.58 игнор, chunks 1–2 → ru p=1.00, лок `ru`, 268.7 с вместо 393 с.
+
+**Регресс-тест**: `VOICEINK_E2E_LANG_FILE=<файл с тихим началом> VOICEINK_E2E_LANG_EXPECT=ru swift test --filter FileLanguageE2ETests` (приложение закрыто — нужен порт 8178).
+
 ## Процесс разработки
 
 ### Git Flow
@@ -222,28 +245,34 @@ open VoiceInk.app        # запуск бандла
 - Человек ревьюит diff и подтверждает
 
 ### Релизный процесс
-1. `git checkout -b release/X.Xb develop`
-2. Bump VERSION, обновить CHANGELOG.md
-3. Полный тестовый цикл (swift test + TESTS.md regression)
-4. `./build-app.sh release` → DMG + SHA256
-5. Мерж в main, тег `vX.Xb`
-6. Back-merge в develop
+Фактический процесс (с 0.5.013):
+1. Всё закоммичено и запушено в `develop`; VERSION и CHANGELOG уже бампнуты (бамп идёт вместе с изменением)
+2. `swift build` (0 warnings) + `swift test` + smoke test по TESTS.md; фиксы — проверить на dev-бандле (`./build-app.sh`, `open VoiceInk.app`)
+3. `./build-app.sh release` → Developer ID подпись + hardened runtime, нотаризация в 2 круга (.app, затем DMG) + staple, `VoiceInk-X.Y.ZZZ.dmg` + SHA256. Проверить `BUILD_EXIT`, `xcrun stapler validate` и `spctl -a -t install`. Известные сбои:
+   - подпись: «A timestamp was expected but was not found» — временный сбой timestamp.apple.com → перезапустить сборку
+   - нотаризация: `HTTP 403 … A required agreement is missing or has expired` — Apple обновила лицензионное соглашение; принять его может только **Account Holder команды 94QK2GK5GT** на developer.apple.com/account. После принятия submit ещё несколько минут может отдавать 403 — подождать и перезапустить
+   - un-notarized DMG никогда не публиковать: `release.sh` при неудачной проверке нотаризации только предупреждает и продолжает
+4. `./scripts/release.sh` → публикация в `gh-pages` (DMG, подписанный `appcast.xml`, `latest.json`, лендинг), ждёт GH Pages build. Проверить live: версия в appcast и SHA256 скачанного DMG совпадают со сборкой
+5. Закоммитить перегенерированные `appcast.xml` / `latest.json` в `develop`; fast-forward `main` до `develop`; тег `vX.Y.ZZZ` на `main`; push `main` + тег
 
 ## Тестирование
 
 ### Автоматические (swift test)
-- 27 юнит-тестов: KeyMap, AppState, Config (Codable, backward compat), StringExtensions
+- 140 юнит-тестов: KeyMap, AppState, Config, ConfigChangeEffects, StringExtensions, AudioConverter, Transcriber, TextReplacer, TextInserter, ProcessHygiene, PostProcessingMode, PostProcessingPipeline
+- Opt-in e2e `FileLanguageE2ETests`: реальный файл через продовый путь (конвертация, чанки, whisper-server по HTTP). Запуск: `VOICEINK_E2E_LANG_FILE=<файл> VOICEINK_E2E_LANG_EXPECT=ru swift test --filter FileLanguageE2ETests` (приложение закрыто)
 - Запуск: `swift test`
 - Тесты в `Tests/VoiceInkTests/`
 
 ### Ручные (TESTS.md)
-- 72 регрессионных теста, smoke test из 7 проверок
+- 106 регрессионных тестов, smoke test из 7 проверок
 - После изменений кода: `swift build` + `swift test` + smoke test
 - После изменений бандла: `./build-app.sh` + `open VoiceInk.app` + smoke test
 - Перед релизом: полная регрессия на нескольких машинах (M3 Max 36GB, M4 24GB, M2 8GB)
 
 ## Документация
 
+- `README.md` — обзор, установка, сборка, ссылки на документацию
+- `SECURITY.md` — модель безопасности, аудит (OWASP), как сообщить об уязвимости
 - `CLAUDE.md` — инструкции для агентов (этот файл)
 - `PROJECT.md` — полный статус, архитектура, бэклог, принятые решения
 - `CHANGELOG.md` — история изменений по версиям

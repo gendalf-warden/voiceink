@@ -119,6 +119,16 @@
 | 6.7.18 | Backward compat config v0.3b | Старый config с `"punctuationEnabled": true` → `dictationMode=.smart` | Подложить старый JSON, проверить лог `dictation: punctuation` |
 | 6.7.19 | Backward compat config v0.4b-dev | Старый dev-config с `"dictationMode": "grammar"` или `"list"` → fail-safe (decode error → defaults) | Не должно крашить приложение |
 
+### 6.8. Файловая транскрипция — язык и отмена
+
+| # | Сценарий | Действие | Ожидание |
+|---|----------|----------|----------|
+| 6.8.1 | Файл начинается с тишины (≥30 с), речь на русском | `Transcribe File…` на такой записи | Весь текст на русском. В логе `Language probe: chunk 0 → en p≈0.5 — ignored`, затем `Expected language: ru` |
+| 6.8.2 | Русский файл с английским фрагментом (code-switch) | Прогнать файл | EN-фрагмент остаётся английским, остальное русское; в логе `whisper is confident it's 'en' … keeping as transcribed` |
+| 6.8.3 | Закрыть окно результата во время транскрипции | Закрыть окно на середине | В логе `File transcription cancelled`, новых строк `Chunk …` нет |
+| 6.8.4 | Новый файл, пока идёт предыдущий | `Transcribe File…` второй раз до окончания первого | В логе `Cancelling the previous file transcription`, дальше идёт только новый прогон |
+| 6.8.5 | e2e на реальном файле (автотест) | `VOICEINK_E2E_LANG_FILE=<файл> VOICEINK_E2E_LANG_EXPECT=ru swift test --filter FileLanguageE2ETests` (приложение закрыто) | Тест зелёный |
+
 ---
 
 ## 7. Вставка текста

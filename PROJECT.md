@@ -91,39 +91,55 @@ File:      Pick file → Convert (AVFoundation) → ASR (whisper) → LLM (optio
 Sources/
 ├── VoiceInk/
 │   └── main.swift                      # Entry point, NSApplication .accessory
-└── VoiceInkLib/
+└── VoiceInkLib/                        # 29 файлов
     ├── AppDelegate.swift               # Оркестратор, pipeline, state machine, first-run → splash
     ├── AppState.swift                  # enum: idle/recording/transcribing/postProcessing/error
-    ├── AudioConverter.swift            # AVFoundation: audio/video → 16kHz mono WAV
-    ├── AudioRecorder.swift             # AVAudioEngine → 16kHz mono WAV
-    ├── Config.swift                    # Codable, auto-detect, bundle-aware, hot reload
-    ├── FileTranscriptionManager.swift  # Оркестратор файловой транскрипции + LLM
+    ├── AsyncSemaphore.swift            # actor-семафор для лимита concurrency
+    ├── AudioConverter.swift            # AVFoundation: audio/video → 16kHz mono WAV, чанки по тишине
+    ├── AudioRecorder.swift             # AVAudioEngine → 16kHz mono WAV, trim / peak / isSilent
+    ├── Config.swift                    # Codable, auto-detect, bundle-aware, loopback-only Ollama
+    ├── ConfigChangeEffects.swift       # Чистые side effects смены конфига (тестируемо)
+    ├── FileTranscriptionManager.swift  # Файловая транскрипция: язык, ASR+LLM pipeline, отмена
     ├── FirstRunWindowController.swift  # Wizard: Microphone + Accessibility permissions
-    ├── HotkeyManager.swift             # CGEventTap, Fn-only mode, auto-retry Accessibility
-    ├── KeyMap.swift                     # Key codes ↔ names, modifier symbols
-    ├── LlamaClient.swift               # Bundled llama-server, /v1/chat/completions, stderr
-    ├── Logger.swift                     # Singleton, file rotation 1MB
-    ├── OllamaClient.swift              # HTTP client, warmup/unload, punctuation prompt
-    ├── SettingsWindowController.swift   # NSWindow, HotkeyRecorderField, punctuation toggle
+    ├── HotkeyManager.swift             # CGEventTap, Fn-only (PTT vs Fn+combo), auto-retry Accessibility
+    ├── KeyMap.swift                    # Key codes ↔ names, modifier symbols
+    ├── LlamaClient.swift               # Bundled llama-server, /v1/chat/completions, Metal backend
+    ├── Logger.swift                    # Singleton, rotation 1MB, 0600, diagnostic-баннер
+    ├── ModelDownloadWindowController.swift  # Прогресс загрузки моделей при первом запуске
+    ├── ModelManager.swift              # Загрузка моделей (models-v1), SHA-256 fail-closed
+    ├── OllamaClient.swift              # Ollama fallback, generate API
+    ├── PostProcessingMode.swift        # off / smart / translate + prompts, протокол LLMProcessor
+    ├── PostProcessingPipeline.swift    # Применение режима через LLMProcessor + guards
+    ├── ProcessHygiene.swift            # Orphan whisper/llama-server: exact path + path-verified port
+    ├── ReplacementsWindowController.swift   # Редактор словаря замен
+    ├── SettingsWindowController.swift  # Настройки: хоткей, режимы «Диктовка» / «Файлы», перевод
     ├── SplashWindowController.swift    # Splash окно с progress bar и вехами
     ├── StatusBarController.swift       # Menu bar icons, animation, info menu + version
+    ├── StringExtensions.swift          # stripCombiningAccents() и другие расширения String
     ├── TextInserter.swift              # Clipboard + CGEvent Cmd+V, layout-aware
+    ├── TextReplacer.swift              # Пользовательские замены (word-boundary)
+    ├── Transcriber.swift               # whisper-server + HTTP, watchdog, детект языка, фильтры
     ├── TranscriptionResultWindowController.swift  # Окно результата файловой транскрипции
-    ├── Transcriber.swift               # whisper-server subprocess + HTTP client
-    └── StringExtensions.swift          # stripCombiningAccents() и другие расширения String
+    └── UpdateController.swift          # Sparkle 2.x, «Check for Updates…»
 
 Tests/
-└── VoiceInkTests/
-    ├── KeyMapTests.swift               # 11 тестов: keyName, modifierSymbols, hotkeyDescription
-    ├── AppStateTests.swift             # 3 теста: description, Equatable
-    ├── ConfigTests.swift               # 7 тестов: Codable round-trip, backward compat, computed props
-    └── StringExtensionsTests.swift     # 6 тестов: stripCombiningAccents
+└── VoiceInkTests/                      # 140 юнит-тестов + opt-in e2e
+    ├── AppStateTests, AudioConverterTests, ConfigTests, ConfigChangeEffectsTests,
+    ├── KeyMapTests, PostProcessingModeTests, PostProcessingPipelineSmokeTests,
+    ├── ProcessHygieneTests, StringExtensionsTests, TextInserterTests, TextReplacerTests,
+    ├── TranscriberTests.swift          # фильтры, скрипты, решения о языке файла
+    └── FileLanguageE2ETests.swift      # opt-in: реальный файл (VOICEINK_E2E_LANG_FILE)
 
 scripts/
-└── pre-merge-check.sh                  # Валидация: swift build + swift test + release build
+├── pre-merge-check.sh                  # Валидация: swift build + swift test + release build
+├── save.sh                             # git add -A + commit + push текущей ветки
+├── release.sh                          # Публикация DMG + appcast + latest.json в gh-pages
+├── preview-ui.sh                       # Быстрая итерация UI (UIPreview target)
+├── upload-models.sh                    # Загрузка моделей в GitHub release models-v1
+└── sparkle-*.sh                        # EdDSA-ключи и подпись DMG для Sparkle
 
-build-app.sh                            # Сборка: dev (.app) / release (.app + DMG)
-VERSION                                 # Текущая версия (0.1b)
+build-app.sh                            # Сборка: dev (.app) / release (.app + DMG, нотаризация)
+VERSION                                 # Текущая версия (MAJOR.MINOR.PATCH) — единственный источник правды
 CHANGELOG.md                            # История изменений (Keep a Changelog)
 dmg_background.png                      # Фон DMG инсталлера
 ```
@@ -189,7 +205,7 @@ Whisper и llama dylibs в раздельных директориях (ggml в�
 - [x] .dmg инсталлер с drag-to-Applications и фоновой стрелкой
 - [x] First-run wizard: запрос Microphone + Accessibility с визуальным статусом
 - [x] Dev/Prod разделение: VERSION файл, dev vs release сборки, версия в Info.plist
-- [x] Версия в меню (VoiceInk v0.1b)
+- [x] Версия в меню (VoiceInk vX.Y.ZZZ)
 - [x] LLM пунктуация в файловой транскрипции (тот же пайплайн что и голосовая)
 - [x] Git-flow: main/develop/feature branches, rebase + ff merge, worktrees для параллельных агентов
 - [x] 60 юнит-тестов (KeyMap, AppState, Config, StringExtensions, AudioConverter, Transcriber) + pre-merge валидация
@@ -198,7 +214,8 @@ Whisper и llama dylibs в раздельных директориях (ggml в�
 - [x] **Параллельный pipeline** — concurrency=2 ASR+LLM, 2.1× ускорение (9× → 19× RTF на 45 мин)
 - [x] **Окно результата**: прогресс-бар, live elapsed+ETA, стат скорости, экспорт TXT/SRT/MD
 - [x] **Фильтр галлюцинаций**: "Продолжение следует...", lone "you", subtitle credits, standalone removal
-- [x] **Языковая защита**: детект языка на первом чанке → script-check на остальных → re-transcribe при mismatch → drop если не помогло
+- [x] **Языковая защита**: язык файла лочится по уверенному консенсусу проб (≥2 согласных, p ≥ 0.8, тихие чанки пропускаются; до 0.5.018 — по одному первому чанку, и тихое начало давало `en`) → script-check на остальных → mismatch-чанк перепроверяется: Whisper уверен → оставляем, иначе re-transcribe с forced языком → drop если не помогло
+- [x] **Отмена прогона**: закрытие окна результата или выбор нового файла останавливают идущую транскрипцию (0.5.018)
 - [x] **CJK-фильтр**: strip китайских/японских/корейских символов для не-CJK языков
 - [x] **LLM translation detection**: если LLM сменил скрипт текста — использовать raw (qwen нарушает "не переводить")
 - [x] **Trim trailing silence**: обрезка хвостовой тишины в AudioRecorder
@@ -246,19 +263,20 @@ swift build           # debug
 swift run             # запуск (нужен Ollama)
 
 # Production: .app бандл
-./build-app.sh           # dev — только .app (~3.5 GB)
-./build-app.sh release   # release — .app + VoiceInk-{VERSION}.dmg
+./build-app.sh           # dev — только .app (~33 MB; модели качаются при первом запуске)
+./build-app.sh release   # release — .app + VoiceInk-{VERSION}.dmg, подпись Developer ID + нотаризация
+./scripts/release.sh     # публикация в gh-pages (DMG + appcast + latest.json)
 open VoiceInk.app        # запуск
 
-# Версия берётся из файла VERSION (сейчас 0.1b)
-# Dev-сборка пишет "dev" в Info.plist, release — версию из VERSION
+# Версия берётся из файла VERSION (MAJOR.MINOR.PATCH)
+# Dev-сборка пишет "<VERSION>+dev" в Info.plist, release — версию из VERSION
 ```
 
 ## Тестирование
 
-- `swift test` — 27 юнит-тестов (KeyMap, AppState, Config, StringExtensions)
+- `swift test` — 140 юнит-тестов + opt-in e2e `FileLanguageE2ETests` (реальный файл, `VOICEINK_E2E_LANG_FILE`)
 - `./scripts/pre-merge-check.sh` — build + test + release build (0 warnings)
-- `TESTS.md` — 72 ручных теста + smoke test из 7 проверок
+- `TESTS.md` — 106 ручных тестов + smoke test из 7 проверок
 - Тестировать на: dev (M3 Max 36GB), M4 24GB, M2 8GB
 
 ## Результаты тестирования LLM-моделей
