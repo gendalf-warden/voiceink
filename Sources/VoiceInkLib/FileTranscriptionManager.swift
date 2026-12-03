@@ -53,6 +53,9 @@ public class FileTranscriptionManager {
         public let text: String
     }
 
+    /// The in-flight pipeline, if any. Cancelled when its window closes or a new file starts.
+    private var currentRun: Task<Void, Never>?
+
     public init() {}
 
     public func startFileTranscription(transcriber: Transcriber) {
@@ -90,15 +93,62 @@ public class FileTranscriptionManager {
 
         log("File transcription: \(fileURL.lastPathComponent)", tag: "FileTranscription")
 
+        // One run at a time: a still-running previous transcription would compete for the
+        // same whisper-server (and double the load). Starting a new file cancels it.
+        if let previous = currentRun {
+            log("Cancelling the previous file transcription (new file selected)", tag: "FileTranscription")
+            previous.cancel()
+        }
+
         // Show result window
         let result = TranscriptionResultWindowController()
         result.show()
         result.setStatus("Opening \(fileURL.lastPathComponent)...")
         self.resultWindow = result
 
-        Task {
+        let run = Task {
             await self.runPipeline(fileURL: fileURL, transcriber: transcriber, window: result)
         }
+        currentRun = run
+        // Closing the result window stops this run (it used to keep transcribing invisibly).
+        result.onClose = { run.cancel() }
+    }
+
+    /// Probe chunks for the file's language and lock it only on confident, agreeing
+    /// evidence (see `Transcriber.resolveFileLanguage`). Silent chunks are skipped without
+    /// spending an inference; low-confidence verdicts (silence/noise → "English", p≈0.5)
+    /// are logged and ignored. Returns nil — auto-detect every chunk — when there is no
+    /// consensus within the probe budget.
+    static func detectFileLanguage(
+        chunks: [AudioConverter.AudioChunk],
+        transcriber: Transcriber,
+        maxProbes: Int = 6,
+        maxScanned: Int = 20
+    ) async -> String? {
+        var probes: [Transcriber.LanguageDetection] = []
+        for chunk in chunks.prefix(maxScanned) {
+            if Task.isCancelled || probes.count >= maxProbes { break }
+            let peak = AudioRecorder.peakAmplitude(url: chunk.url)
+            if peak >= 0 && peak < AudioRecorder.speechFloor {
+                log("Language probe: chunk \(chunk.index) is silent (peak \(String(format: "%.3f", peak))) — skipped", tag: "FileTranscription")
+                continue
+            }
+            do {
+                let detection = try await transcriber.detectLanguage(
+                    audioURL: chunk.url, timeout: max(60, chunk.duration * 2))
+                probes.append(detection)
+                let verdict = Transcriber.isConfident(detection) ? "" : " — ignored (low confidence / no speech)"
+                log("Language probe: chunk \(chunk.index) → \(detection.language.isEmpty ? "?" : detection.language) p=\(String(format: "%.2f", detection.probability))\(verdict)", tag: "FileTranscription")
+                if let language = Transcriber.resolveFileLanguage(probes) {
+                    log("Expected language: \(language) (confident on \(probes.filter { Transcriber.isConfident($0) && $0.language == language }.count) probes; mismatched chunks are re-checked)", tag: "FileTranscription")
+                    return language
+                }
+            } catch {
+                log("Language probe failed on chunk \(chunk.index): \(error)", tag: "FileTranscription")
+            }
+        }
+        log("Expected language: none — no confident consensus after \(probes.count) probe(s); every chunk is auto-detected", tag: "FileTranscription")
+        return nil
     }
 
     private func runPipeline(fileURL: URL, transcriber: Transcriber, window: TranscriptionResultWindowController) async {
@@ -150,26 +200,17 @@ public class FileTranscriptionManager {
                 }
             }
 
-            // Step 4a: Detect language on first chunk — sets the "expected" language for the file.
-            // Each chunk is still auto-detected (for legitimate code-switching), but if a chunk's
-            // detection differs from expected, we re-transcribe with expected language forced
-            // (rejects rare hallucinations where Whisper mis-detects a noisy chunk as English/Chinese).
+            // Step 4a: Decide the file's expected language. Each chunk is still auto-detected
+            // (legit code-switching); a chunk whose script differs from the expected language
+            // is re-checked in runASR. The expected language is locked only on confident,
+            // agreeing evidence — a recording that opens with silence used to lock to English
+            // (silence → "Thank you.", p≈0.55) and then force English onto every Russian chunk.
             var expectedLanguage: String? = nil
             if chunks.count > 1 {
                 window.setStatus("Detecting language...")
-                do {
-                    let firstChunk = chunks[0]
-                    let timeout = max(60, firstChunk.duration * 2)
-                    let (_, detected) = try await transcriber.transcribeDetectLanguage(
-                        audioURL: firstChunk.url, timeout: timeout)
-                    if !detected.isEmpty {
-                        expectedLanguage = detected
-                        log("Expected language: \(detected) (mismatched chunks will be re-transcribed)", tag: "FileTranscription")
-                    }
-                } catch {
-                    log("Language detection failed: \(error)", tag: "FileTranscription")
-                }
+                expectedLanguage = await Self.detectFileLanguage(chunks: chunks, transcriber: transcriber)
             }
+            if Task.isCancelled { throw CancellationError() }
 
             // Step 4b: Pipeline (parallel or sequential per `lowMemoryMode`).
             let ollamaReady = ollamaClient != nil
@@ -199,24 +240,33 @@ public class FileTranscriptionManager {
 
                     if let expected = targetLang,
                        !text.isEmpty,
-                       !Transcriber.scriptMatches(text, language: expected) {
+                       !Transcriber.scriptMatches(text, language: expected),
+                       !Task.isCancelled {
                         let preview = String(text.prefix(60))
-                        log("Chunk \(chunk.index): ASR script mismatch — '\(preview)'. Re-transcribing with \(expected) forced.", tag: "FileTranscription")
-                        do {
-                            let retry = try await transcriber.transcribe(
-                                audioURL: chunk.url,
-                                timeout: timeout,
-                                languageOverride: expected
-                            )
-                            if !retry.isEmpty && Transcriber.scriptMatches(retry, language: expected) {
-                                text = retry
-                            } else {
-                                log("Chunk \(chunk.index): still mismatch after forced '\(expected)' — dropping", tag: "FileTranscription")
+                        // Before overriding, ask whisper how sure it is about this chunk's own
+                        // language: confident → genuine other-language speech (or a wrong lock),
+                        // keep it; weak → noise hallucination, force the expected language.
+                        let own = try? await transcriber.detectLanguage(audioURL: chunk.url, timeout: timeout)
+                        if let own, !Transcriber.shouldForceExpectedLanguage(chunkDetection: own, expected: expected) {
+                            log("Chunk \(chunk.index): script differs from expected '\(expected)', but whisper is confident it's '\(own.language)' (p=\(String(format: "%.2f", own.probability))) — keeping as transcribed", tag: "FileTranscription")
+                        } else {
+                            log("Chunk \(chunk.index): ASR script mismatch — '\(preview)'. Re-transcribing with \(expected) forced.", tag: "FileTranscription")
+                            do {
+                                let retry = try await transcriber.transcribe(
+                                    audioURL: chunk.url,
+                                    timeout: timeout,
+                                    languageOverride: expected
+                                )
+                                if !retry.isEmpty && Transcriber.scriptMatches(retry, language: expected) {
+                                    text = retry
+                                } else {
+                                    log("Chunk \(chunk.index): still mismatch after forced '\(expected)' — dropping", tag: "FileTranscription")
+                                    text = ""
+                                }
+                            } catch {
+                                log("Re-transcribe failed for chunk \(chunk.index), dropping", tag: "FileTranscription")
                                 text = ""
                             }
-                        } catch {
-                            log("Re-transcribe failed for chunk \(chunk.index), dropping", tag: "FileTranscription")
-                            text = ""
                         }
                     }
 
@@ -277,6 +327,7 @@ public class FileTranscriptionManager {
                 let phaseLabel = wantsLLM ? "1/2" : "1/1"
                 window.setStatus("Phase \(phaseLabel): transcribing...")
                 for (i, chunk) in chunks.enumerated() {
+                    if Task.isCancelled { break }
                     let raw = await runASR(chunk: chunk)
                     rawByIndex[chunk.index] = raw
                     // Stream raw text right away — visible to the user before LLM phase
@@ -305,6 +356,7 @@ public class FileTranscriptionManager {
                     // until each one is replaced by the LLM-processed version below.
                     window.beginPhase(label: "Phase 2/2: post-processing 0/\(totalChunks)...", totalChunks: totalChunks)
                     for (i, chunk) in chunks.enumerated() {
+                        if Task.isCancelled { break }
                         let raw = rawByIndex[chunk.index] ?? ""
                         let finalText = raw.isEmpty ? "" : await runLLM(raw: raw, chunkIndex: chunk.index)
                         window.updateChunkText(index: chunk.index, text: finalText)
@@ -322,9 +374,12 @@ public class FileTranscriptionManager {
                 await withTaskGroup(of: Void.self) { group in
                     for chunk in chunks {
                         group.addTask {
+                            if Task.isCancelled { return }
                             await asrSem.wait()
+                            if Task.isCancelled { await asrSem.signal(); return }
                             let raw = await runASR(chunk: chunk)
                             await asrSem.signal()
+                            if Task.isCancelled { return }
 
                             await llmSem.wait()
                             let finalText = await runLLM(raw: raw, chunkIndex: chunk.index)
@@ -345,6 +400,8 @@ public class FileTranscriptionManager {
                 }
             }
 
+            if Task.isCancelled { throw CancellationError() }
+
             let totalTime = Date().timeIntervalSince(pipelineStart)
             window.finishStreaming(totalTime: totalTime)
             // Diagnostic: count empty chunks and find their range.
@@ -361,6 +418,10 @@ public class FileTranscriptionManager {
             // Release lazy-loaded LLM (no-op if eagerly loaded for dictation)
             await onLLMRelease?()
 
+        } catch is CancellationError {
+            log("File transcription cancelled", tag: "FileTranscription")
+            window.setStatus("Cancelled")
+            await onLLMRelease?()
         } catch {
             log("File transcription failed: \(error)", tag: "FileTranscription")
             window.setError("Error: \(error.localizedDescription)")

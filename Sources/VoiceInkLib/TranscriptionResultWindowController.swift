@@ -4,6 +4,9 @@ import Foundation
 /// Window that shows file transcription progress and streams chunks as they arrive.
 /// Supports: timestamp toggle, Copy, Save as TXT/SRT/MD, live stats.
 public class TranscriptionResultWindowController: NSObject, NSWindowDelegate {
+    /// Called once when the user closes the window (FileTranscriptionManager cancels the run).
+    public var onClose: (() -> Void)?
+
     private var window: NSWindow?
     private var statusLabel: NSTextField!
     private var statsLabel: NSTextField!
@@ -427,5 +430,9 @@ public class TranscriptionResultWindowController: NSObject, NSWindowDelegate {
     public func windowWillClose(_ notification: Notification) {
         window = nil
         NSApp.hideDockIfNoWindows()
+        // Stop the transcription feeding this window — closing it means "I'm done".
+        let onClose = self.onClose
+        self.onClose = nil
+        onClose?()
     }
 }

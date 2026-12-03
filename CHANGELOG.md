@@ -5,6 +5,40 @@ Format follows [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+## [0.5.018] - 2026-12-03
+
+### Fixed — Russian files transcribed into English
+A 45-min Russian meeting recording came out entirely in English. The recording opens
+with ~30 s of silence; the file's language was decided from that first chunk alone, and
+whisper labels silence as English (p≈0.55, text "Thank you."). With `en` locked as the
+"expected" language, every real Russian chunk failed the script check and was
+re-transcribed with English forced — turning the whole transcript into English.
+- **Multi-probe language lock:** `FileTranscriptionManager.detectFileLanguage` probes up
+  to 6 chunks (silent ones skipped without an inference), ignores verdicts whisper isn't
+  confident about (`detected_language_probability` < 0.8, or no real speech), and locks a
+  language only when ≥2 confident probes agree with a strict majority
+  (`Transcriber.resolveFileLanguage`). Otherwise nothing is locked and every chunk keeps its
+  own auto-detected language. On the reported file: chunk 0 → en p=0.58 ignored,
+  chunks 1–2 → ru p=1.00 → `ru`.
+- **Self-correcting mismatch check:** a chunk whose script differs from the expected
+  language is re-checked first — if whisper is confident about the chunk's own language it
+  is kept as transcribed (code-switching, or a wrong lock); only weak verdicts (noise
+  hallucinations) are re-transcribed with the expected language forced
+  (`Transcriber.shouldForceExpectedLanguage`). A wrong lock can no longer rewrite a file.
+- `Transcriber.detectLanguage` now returns whisper's language probability
+  (replaces `transcribeDetectLanguage`).
+
+### Fixed — closed transcriptions kept running
+Closing the result window didn't stop its run: it kept transcribing in the background, so
+retrying a file stacked a second full run on the same whisper-server. Closing the window
+now cancels its run, and starting a new file cancels one still in progress.
+
+### Tests
++5 unit tests on the language decisions (built from the real recording's numbers) and an
+opt-in end-to-end test (`FileLanguageE2ETests`, runs only with `VOICEINK_E2E_LANG_FILE`)
+that drives the production path — conversion, chunking, whisper-server over HTTP — on a
+real file.
+
 ## [0.5.017] - 2026-09-04
 
 ### Fixed — Metal backend, for real this time

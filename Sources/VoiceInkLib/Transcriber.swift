@@ -245,12 +245,12 @@ public class Transcriber {
 
     public func transcribe(audioURL: URL, timeout: TimeInterval = 30, languageOverride: String? = nil) async throws -> String {
         let language = languageOverride ?? config.language
-        let (text, _) = try await sendInferenceWithWatchdog(
+        let text = try await sendInferenceWithWatchdog(
             audioURL: audioURL,
             timeout: timeout,
             language: language,
             responseFormat: "text"
-        )
+        ).text
         let stripped = Transcriber.stripForeignChars(text, language: language)
         let cleaned = Transcriber.removeHallucinations(stripped)
         Transcriber.logFilterAction(before: stripped, after: cleaned)
@@ -274,18 +274,90 @@ public class Transcriber {
         }
     }
 
-    /// Transcribe and detect language. Used on first chunk of a file to lock language for subsequent chunks.
-    /// Returns (cleaned text, detected language ISO code like "ru"/"en").
-    public func transcribeDetectLanguage(audioURL: URL, timeout: TimeInterval = 30) async throws -> (text: String, language: String) {
-        let (text, language) = try await sendInferenceWithWatchdog(
+    /// Whisper's verdict on one audio chunk's language (from `verbose_json`).
+    public struct LanguageDetection: Equatable {
+        /// Hallucination-filtered transcript of the chunk ("" for silence / pure hallucination).
+        public let text: String
+        /// ISO 639-1 code ("ru", "en"), "" if whisper didn't report one.
+        public let language: String
+        /// whisper's `detected_language_probability` (0 if the server didn't report it).
+        public let probability: Double
+
+        public init(text: String, language: String, probability: Double) {
+            self.text = text
+            self.language = language
+            self.probability = probability
+        }
+    }
+
+    /// Transcribe a chunk with language auto-detection and report how sure whisper is.
+    public func detectLanguage(audioURL: URL, timeout: TimeInterval = 30) async throws -> LanguageDetection {
+        let result = try await sendInferenceWithWatchdog(
             audioURL: audioURL,
             timeout: timeout,
             language: "auto",
             responseFormat: "verbose_json"
         )
-        let cleaned = Transcriber.removeHallucinations(text)
-        Transcriber.logFilterAction(before: text, after: cleaned)
-        return (cleaned, Transcriber.toISOCode(language))
+        let cleaned = Transcriber.removeHallucinations(result.text)
+        Transcriber.logFilterAction(before: result.text, after: cleaned)
+        return LanguageDetection(
+            text: cleaned,
+            language: result.language.isEmpty ? "" : Transcriber.toISOCode(result.language),
+            probability: result.languageProbability
+        )
+    }
+
+    // MARK: - File language decisions (pure, unit-tested)
+
+    /// Minimum whisper language probability to trust a detection. Silence and room
+    /// noise come back as English with ~0.5 (plus a "Thank you." hallucination);
+    /// real speech scores ~0.99.
+    public static let confidentLanguageProbability = 0.8
+
+    /// True when a probe is trustworthy evidence of what language is being spoken:
+    /// a language was reported, there is real (non-hallucinated) text, and whisper
+    /// is confident.
+    public static func isConfident(
+        _ detection: LanguageDetection,
+        minProbability: Double = confidentLanguageProbability
+    ) -> Bool {
+        !detection.language.isEmpty
+            && !detection.text.isEmpty
+            && detection.probability >= minProbability
+    }
+
+    /// Decide a file's expected language from language probes. Locks a language only
+    /// when it was confidently detected on at least `requiredAgreement` probes AND holds
+    /// a strict majority of the confident ones; otherwise returns nil (no lock — every
+    /// chunk keeps its own auto-detected language). Locking the wrong language is far
+    /// more destructive than not locking, so weak or split evidence means no lock.
+    public static func resolveFileLanguage(
+        _ probes: [LanguageDetection],
+        requiredAgreement: Int = 2,
+        minProbability: Double = confidentLanguageProbability
+    ) -> String? {
+        let confident = probes.filter { isConfident($0, minProbability: minProbability) }
+        var votes: [String: Int] = [:]
+        for probe in confident { votes[probe.language, default: 0] += 1 }
+        guard let (language, count) = votes.max(by: { $0.value < $1.value }) else { return nil }
+        guard count >= requiredAgreement, count * 2 > confident.count else { return nil }
+        return language
+    }
+
+    /// A chunk's text is in a different script than the file's expected language. Force
+    /// the expected language only when the chunk's own detection is weak (noise/silence
+    /// hallucination). If whisper is confident the chunk is another language — genuine
+    /// code-switching, or a wrong file-level lock — keep the chunk as transcribed.
+    public static func shouldForceExpectedLanguage(
+        chunkDetection: LanguageDetection,
+        expected: String,
+        minProbability: Double = confidentLanguageProbability
+    ) -> Bool {
+        if isConfident(chunkDetection, minProbability: minProbability)
+            && chunkDetection.language != expected.lowercased() {
+            return false
+        }
+        return true
     }
 
     /// Wrap `sendInference` with a watchdog: on URL timeout, assume whisper-server is hung
@@ -294,7 +366,7 @@ public class Transcriber {
     /// it as an ASR failure and writes an empty chunk.
     private func sendInferenceWithWatchdog(
         audioURL: URL, timeout: TimeInterval, language: String, responseFormat: String
-    ) async throws -> (String, String) {
+    ) async throws -> InferenceResult {
         // Proactive restart BEFORE the call: preempt Metal deadlock by cycling the
         // server every N inferences. With concurrency=2 the second in-flight request
         // may be killed by this restart — that's fine: the watchdog catch-block below
@@ -421,8 +493,16 @@ public class Transcriber {
             .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    /// Low-level inference call. Returns (text, detectedLanguage). detectedLanguage is "" for non-verbose formats.
-    private func sendInference(audioURL: URL, timeout: TimeInterval, language: String, responseFormat: String) async throws -> (String, String) {
+    /// Raw whisper-server response. `language` / `languageProbability` are only filled
+    /// for `verbose_json` ("" / 0 for plain text).
+    struct InferenceResult {
+        let text: String
+        let language: String
+        let languageProbability: Double
+    }
+
+    /// Low-level inference call.
+    private func sendInference(audioURL: URL, timeout: TimeInterval, language: String, responseFormat: String) async throws -> InferenceResult {
         let url = URL(string: "http://\(serverHost):\(serverPort)/inference")!
         let audioData = try Data(contentsOf: audioURL)
 
@@ -464,13 +544,15 @@ public class Transcriber {
 
         if responseFormat == "text" {
             let text = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            return (text, "")
+            return InferenceResult(text: text, language: "", languageProbability: 0)
         } else {
-            // verbose_json: { "text": "...", "language": "ru", "segments": [...] }
+            // verbose_json: { "text": "...", "language": "russian",
+            //                 "detected_language_probability": 0.99, "segments": [...] }
             let json = try JSONSerialization.jsonObject(with: data) as? [String: Any] ?? [:]
             let text = (json["text"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            let detectedLang = (json["language"] as? String) ?? ""
-            return (text, detectedLang)
+            let detectedLang = (json["language"] as? String) ?? (json["detected_language"] as? String) ?? ""
+            let probability = (json["detected_language_probability"] as? NSNumber)?.doubleValue ?? 0
+            return InferenceResult(text: text, language: detectedLang, languageProbability: probability)
         }
     }
 

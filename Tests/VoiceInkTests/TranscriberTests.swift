@@ -190,4 +190,53 @@ final class TranscriberTests: XCTestCase {
         // Unknown language code — don't flag anything
         XCTAssertTrue(Transcriber.scriptMatches("Some text", language: "klingon"))
     }
+
+    // MARK: - File language detection (Боровикова recording: silent 30s opening)
+
+    private typealias LD = Transcriber.LanguageDetection
+    /// Real verdict on the recording's silent opening: English, p=0.554, "Thank you." (filtered → "").
+    private let silentOpening = LD(text: "", language: "en", probability: 0.554)
+    private let russianSpeech = LD(text: "Всем приветики, здравствуйте", language: "ru", probability: 0.999)
+    private let russianSpeech2 = LD(text: "Мы же ждём ещё коллегу", language: "ru", probability: 0.99)
+    private let englishSpeech = LD(text: "Let's start the meeting", language: "en", probability: 0.98)
+
+    func testConfidenceRejectsSilenceAndWeakVerdicts() {
+        XCTAssertTrue(Transcriber.isConfident(russianSpeech))
+        XCTAssertFalse(Transcriber.isConfident(silentOpening), "silence → English p≈0.55 must not count")
+        XCTAssertFalse(Transcriber.isConfident(LD(text: "Thank you", language: "en", probability: 0.554)))
+        XCTAssertFalse(Transcriber.isConfident(LD(text: "Текст", language: "", probability: 0.99)), "no language")
+        XCTAssertFalse(Transcriber.isConfident(LD(text: "", language: "ru", probability: 0.99)), "no speech")
+    }
+
+    func testSilentOpeningDoesNotLockEnglish() {
+        // Old behaviour locked "en" from the first chunk. Now one confident vote isn't enough…
+        XCTAssertNil(Transcriber.resolveFileLanguage([silentOpening]))
+        XCTAssertNil(Transcriber.resolveFileLanguage([silentOpening, russianSpeech]))
+        // …and two agreeing confident probes lock the real language.
+        XCTAssertEqual(Transcriber.resolveFileLanguage([silentOpening, russianSpeech, russianSpeech2]), "ru")
+    }
+
+    func testFileLanguageNeedsStrictMajorityOfConfidentProbes() {
+        XCTAssertEqual(Transcriber.resolveFileLanguage([russianSpeech, englishSpeech, russianSpeech2]), "ru")
+        XCTAssertNil(Transcriber.resolveFileLanguage([russianSpeech, englishSpeech]))
+        XCTAssertNil(Transcriber.resolveFileLanguage([russianSpeech, englishSpeech, russianSpeech2, englishSpeech]),
+                     "tie → no lock, auto-detect every chunk")
+        XCTAssertNil(Transcriber.resolveFileLanguage([]))
+        XCTAssertNil(Transcriber.resolveFileLanguage([silentOpening, silentOpening, silentOpening]))
+    }
+
+    func testMismatchedChunkKeptWhenWhisperIsConfident() {
+        // A wrong "en" lock must not turn confident Russian speech into English.
+        XCTAssertFalse(Transcriber.shouldForceExpectedLanguage(chunkDetection: russianSpeech, expected: "en"))
+        // Genuine code-switch in a Russian file stays as spoken.
+        XCTAssertFalse(Transcriber.shouldForceExpectedLanguage(chunkDetection: englishSpeech, expected: "ru"))
+    }
+
+    func testMismatchedChunkForcedWhenVerdictIsWeak() {
+        // Noise hallucinated as English in a Russian file → force Russian (the guard's purpose).
+        XCTAssertTrue(Transcriber.shouldForceExpectedLanguage(chunkDetection: silentOpening, expected: "ru"))
+        XCTAssertTrue(Transcriber.shouldForceExpectedLanguage(
+            chunkDetection: LD(text: "Thank you", language: "en", probability: 0.6), expected: "ru"))
+    }
 }
+

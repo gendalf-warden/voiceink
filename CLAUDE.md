@@ -4,7 +4,7 @@
 
 **Расположение**: `/Users/dima/CLAUDE PROJECTS/VoiceInk` (вынесен из iCloud Drive 2026-06 — см. «Важные технические детали»). Бэкап = GitHub `gendalf-warden/voiceink`, НЕ iCloud.
 
-Текущая версия: см. файл `VERSION` (на момент написания — `0.5.014`).
+Текущая версия: см. файл `VERSION` (на момент написания — `0.5.018`).
 
 ## Сборка
 
@@ -116,7 +116,7 @@ open VoiceInk.app        # запуск бандла
 - **Combining accents**: Whisper иногда добавляет диакритику к русскому тексту — `stripCombiningAccents()` фильтрует Unicode 0x0300-0x036F
 - **LlamaClient robustness**: startServer() кидает ошибку если сервер не стартовал, waitForServer() проверяет что процесс жив, warmup() помечает сервер мёртвым при ошибке, stderr логируется при крэше
 - **File transcription**: поддержка mp3/wav/m4a/mp4/mov через AVFoundation (без ffmpeg), конвертация в 16kHz WAV, chunked (30с по тишине) + параллельный pipeline (concurrency=2, +2.1× скорость), streaming в окно
-- **Language filtering**: детект языка на первом чанке → scriptMatches на остальных → re-transcribe при mismatch → drop если не помогло. CJK-фильтр. Post-LLM script-check (ловит переводы qwen'а)
+- **Language filtering**: язык файла лочится только по уверенному консенсусу — `detectFileLanguage` пробует до 6 чанков (тихие пропускает), игнорирует вердикты с `detected_language_probability` < 0.8 или без речи, лочит язык если ≥2 уверенных пробы согласны (`Transcriber.resolveFileLanguage`), иначе не лочит. Чанк с другим скриптом сначала перепроверяется: whisper уверен в своём языке → оставляем (code-switch или ошибочный лок), неуверен → re-transcribe с forced expected (`shouldForceExpectedLanguage`) → drop если не помогло. НЕЛЬЗЯ лочить язык по одному первому чанку: тишина = «English p≈0.55» (баг 0.5.018). CJK-фильтр. Post-LLM script-check (ловит переводы qwen'а). Закрытие окна результата отменяет прогон (`onClose` → `Task.cancel`)
 - **Hallucination filters**: `Transcriber.removeHallucinations()` — "Продолжение следует...", lone "you", subtitle credits. Standalone-чанки целиком удаляются. 3× length guard в AppDelegate/FileTranscriptionManager
 - **Smart punctuation split**: `config.punctuationEnabled` — для диктовки (on), `config.filePunctuationEnabled` — для файлов (off по умолчанию). Основано на quality-эксперименте: LLM иногда перефразирует и меняет слова
 - **LLM lazy lifecycle**: dictation=on → eager load на старте; dictation=off+files=on → lazy load на каждой файловой транскрипции, выгрузка после; обе off → не загружается. Helpers: `startLLMSync`/`ensureLLMReady`/`releaseLazyLLM`. FileTranscriptionManager использует callbacks `onLLMNeeded`/`onLLMRelease`
