@@ -6,57 +6,59 @@
         <description>VoiceInk macOS dictation app — release feed</description>
         <language>en</language>
         <item>
-            <title>Version 0.5.017</title>
-            <pubDate>Fri, 04 Sep 2026 07:59:12 +0000</pubDate>
-            <sparkle:version>0.5.017</sparkle:version>
-            <sparkle:shortVersionString>0.5.017</sparkle:shortVersionString>
+            <title>Version 0.5.018</title>
+            <pubDate>Fri, 04 Dec 2026 06:54:15 +0000</pubDate>
+            <sparkle:version>0.5.018</sparkle:version>
+            <sparkle:shortVersionString>0.5.018</sparkle:shortVersionString>
             <sparkle:minimumSystemVersion>13.0</sparkle:minimumSystemVersion>
             <description><![CDATA[
-<h3>Fixed — Metal backend, for real this time</h3>
+<h3>Fixed — Russian files transcribed into English</h3>
+<p>A 45-min Russian meeting recording came out entirely in English. The recording opens</p>
+<p>with ~30 s of silence; the file&#x27;s language was decided from that first chunk alone, and</p>
+<p>whisper labels silence as English (p≈0.55, text &quot;Thank you.&quot;). With <code>en</code> locked as the</p>
+<p>&quot;expected&quot; language, every real Russian chunk failed the script check and was</p>
+<p>re-transcribed with English forced — turning the whole transcript into English.</p>
+<ul>
+  <li><strong>Multi-probe language lock:</strong> <code>FileTranscriptionManager.detectFileLanguage</code> probes up</li>
+</ul>
+<p>  to 6 chunks (silent ones skipped without an inference), ignores verdicts whisper isn&#x27;t</p>
+<p>  confident about (<code>detected_language_probability</code> &lt; 0.8, or no real speech), and locks a</p>
+<p>  language only when ≥2 confident probes agree with a strict majority</p>
+<p>  (<code>Transcriber.resolveFileLanguage</code>). Otherwise nothing is locked and every chunk keeps its</p>
+<p>  own auto-detected language. On the reported file: chunk 0 → en p=0.58 ignored,</p>
+<p>  chunks 1–2 → ru p=1.00 → <code>ru</code>.</p>
+<ul>
+  <li><strong>Self-correcting mismatch check:</strong> a chunk whose script differs from the expected</li>
+</ul>
+<p>  language is re-checked first — if whisper is confident about the chunk&#x27;s own language it</p>
+<p>  is kept as transcribed (code-switching, or a wrong lock); only weak verdicts (noise</p>
+<p>  hallucinations) are re-transcribed with the expected language forced</p>
+<p>  (<code>Transcriber.shouldForceExpectedLanguage</code>). A wrong lock can no longer rewrite a file.</p>
+<ul>
+  <li><code>Transcriber.detectLanguage</code> now returns whisper&#x27;s language probability</li>
+</ul>
+<p>  (replaces <code>transcribeDetectLanguage</code>).</p>
 
-<p>0.5.016 claimed to fix this and did not. The <code>WARNING: no Metal backend registered</code></p>
-<p>line that 0.5.016 added is what caught it: on the first 0.5.016 run the LLM was still</p>
-<p>decoding on the CPU, and a 1h45m file came out at 5.3x realtime instead of the</p>
-<p>projected 12x.</p>
+<p><strong>Verified in the app</strong> (dev build, the reported 45-min file): chunk 0 → en p=0.58</p>
+<p>ignored, chunks 1–2 → ru p=1.00 → <code>ru</code>. Only chunk 0 (the silent opening) was flagged:</p>
+<p>forced to Russian, no speech found, dropped. Done in 268.7 s vs 393 s for the broken run,</p>
+<p>which had transcribed ~90 chunks twice.</p>
 
-<p><strong>Cause:</strong> ggml&#x27;s directory scan ranks backend plugins by their exported</p>
-<p><code>ggml_backend_score</code>. <code>libggml-cpu-apple_*.so</code> export one; <code>libggml-metal.so</code> does not,</p>
-<p>so Metal scores 0 and the scan skips it — silently. llama-server then prints &quot;no usable</p>
-<p>GPU found&quot;, ignores <code>-ngl 99</code> and runs the 3B model on 4 CPU threads. The 0.5.016</p>
-<p>verification was wrong: it ran the *dev* bundle under <code>sandbox-exec</code>, a combination that</p>
-<p>happened to load Metal, and did not reproduce against the shipped release bundle.</p>
+<h3>Fixed — closed transcriptions kept running</h3>
+<p>Closing the result window didn&#x27;t stop its run: it kept transcribing in the background, so</p>
+<p>retrying a file stacked a second full run on the same whisper-server. Closing the window</p>
+<p>now cancels its run, and starting a new file cancels one still in progress.</p>
 
-<p><strong>Fix:</strong> <code>LlamaClient</code> sets <code>GGML_BACKEND_PATH</code> to the Metal plugin&#x27;s exact file path.</p>
-<p>Unlike the scan, that path is explicit and not silent about failures. Verified from the</p>
-<p>app&#x27;s own log, not a shell approximation.</p>
-
-<p>The backend report itself had to be fixed too: ggml does not write its</p>
-<p><code>load_backend:</code> lines in one go — the scanned backends come first, the one named by</p>
-<p><code>GGML_BACKEND_PATH</code> after — so reporting on the first stderr chunk saw only the CPU</p>
-<p>backend and printed the &quot;no Metal backend&quot; warning even when Metal was loaded and the</p>
-<p>LLM was running at full speed. The lines are now accumulated and reported once the</p>
-<p>server is up.</p>
-
-<p><code>reportBackends</code> also warns when *two* Metal backends register — that happens when</p>
-<p>another ggml install (homebrew) is on the machine, and llama then splits the model</p>
-<p>across duplicate devices and drops to ~22 tok/s, worse than CPU.</p>
-
-<p><strong>Measured end to end</strong> (real pipeline: 30s chunks, concurrency 2, ASR then LLM):</p>
-
-<p>| audio | ASR | LLM | total | realtime |</p>
-<p>|---|---|---|---|---|</p>
-<p>| 1 min | 1.9 s | 3.0 s | 5.0 s | 12.0x |</p>
-<p>| 5 min | 7.2 s | 10.9 s | 18.5 s | 16.2x |</p>
-<p>| 15 min | 20.9 s | 29.5 s | 51.4 s | 17.5x |</p>
-
-<p>Same 5-min file with the LLM on CPU: 72.0 s for the LLM stage, 79.7 s total, 3.76x.</p>
-<p>Scaling is linear with length — the earlier slowness was entirely the CPU fallback,</p>
-<p>not chunk-count degradation.</p>]]></description>
+<h3>Tests</h3>
+<p>+5 unit tests on the language decisions (built from the real recording&#x27;s numbers) and an</p>
+<p>opt-in end-to-end test (<code>FileLanguageE2ETests</code>, runs only with <code>VOICEINK_E2E_LANG_FILE</code>)</p>
+<p>that drives the production path — conversion, chunking, whisper-server over HTTP — on a</p>
+<p>real file.</p>]]></description>
             <enclosure
-                url="https://gendalf-warden.github.io/voiceink/VoiceInk-0.5.017.dmg"
-                length="12992445"
+                url="https://gendalf-warden.github.io/voiceink/VoiceInk-0.5.018.dmg"
+                length="13005613"
                 type="application/octet-stream"
-                sparkle:edSignature="XJ1jDsHq1bWY3nuJPWms0WXF0pVTgSB2ehXbHOTZ/IF2Me4oEfjFqwWRuEgtXwIBc+8jRrkMHyaV0FtnBDBmAA==" />
+                sparkle:edSignature="xhXUThsR3kXiOkT5KmrvKJ/WnX0WZAe7Be4lUB8sscsajdUg70kUKd2r3N/PK9xalO8fpIVwbb/hrZr5xKroAQ==" />
         </item>
     </channel>
 </rss>
