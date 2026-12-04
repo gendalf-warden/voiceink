@@ -83,10 +83,12 @@ open VoiceInk.app        # запуск бандла
   - `PostProcessingPipeline.swift` — stateless применение режима к тексту через `LLMProcessor` с guard'ами (3× length, script)
   - `ConfigChangeEffects.swift` — чистое описание side effects при смене конфига (тестируется без AppKit)
 - `Sources/UIPreview/main.swift` — fast UI iteration harness (swift run UIPreview)
-- `Tests/VoiceInkTests/` — 140 юнит-тестов + opt-in e2e (по умолчанию skipped)
-  - `KeyMapTests`, `AppStateTests`, `ConfigTests`, `ConfigChangeEffectsTests`, `StringExtensionsTests`, `AudioConverterTests`, `TranscriberTests`, `TextReplacerTests`, `TextInserterTests`, `ProcessHygieneTests`, `PostProcessingModeTests`, `PostProcessingPipelineSmokeTests`
+- `Tests/VoiceInkTests/` — 156 юнит-тестов + opt-in e2e и model bench (по умолчанию skipped)
+  - `KeyMapTests`, `AppStateTests`, `ConfigTests`, `ConfigChangeEffectsTests`, `StringExtensionsTests`, `AudioConverterTests`, `TranscriberTests`, `TextReplacerTests`, `TextInserterTests`, `ProcessHygieneTests`, `PostProcessingModeTests`, `PostProcessingPipelineSmokeTests`, `BenchMetricsTests`
   - `FileLanguageE2ETests` — opt-in: реальный файл через продовый путь, запускается только с `VOICEINK_E2E_LANG_FILE`
+  - `ModelBench/` — opt-in model bench (`ModelBenchTests` + `BenchRunner` / `BenchMetrics` / `BenchReport`), запускается через `scripts/model-bench.sh`
 - `scripts/pre-merge-check.sh` — валидация перед мержем (build + test + release build)
+- `scripts/model-bench.sh` — сравнение моделей/движков-кандидатов на реальной записи (см. «Тестирование → Model bench»)
 - `CHANGELOG.md` — история изменений по версиям (Keep a Changelog)
 - `build-app.sh` — сборка .app бандла в /tmp (обход iCloud xattr), dylib bundling, DMG (release only)
 - `VERSION` — текущая версия приложения
@@ -106,7 +108,7 @@ open VoiceInk.app        # запуск бандла
 
 ## Не трогать
 
-- Модель qwen2.5:3b — протестирована, лучший баланс. Не менять без тестов
+- Модель qwen2.5:3b — протестирована, лучший баланс. Не менять без тестов (тест = `scripts/model-bench.sh`, см. «Тестирование → Model bench»)
 - whisper-server подход (subprocess + HTTP) — валидирован, не переключать на CLI
 - Формат аудио 16kHz mono PCM — требование whisper
 - llama-server endpoint `/v1/chat/completions` — НЕ `/completion` (без chat template LLM добавляет контент вместо пунктуации)
@@ -258,10 +260,19 @@ open VoiceInk.app        # запуск бандла
 ## Тестирование
 
 ### Автоматические (swift test)
-- 140 юнит-тестов: KeyMap, AppState, Config, ConfigChangeEffects, StringExtensions, AudioConverter, Transcriber, TextReplacer, TextInserter, ProcessHygiene, PostProcessingMode, PostProcessingPipeline
+- 156 юнит-тестов: KeyMap, AppState, Config, ConfigChangeEffects, StringExtensions, AudioConverter, Transcriber, TextReplacer, TextInserter, ProcessHygiene, PostProcessingMode, PostProcessingPipeline, BenchMetrics
 - Opt-in e2e `FileLanguageE2ETests`: реальный файл через продовый путь (конвертация, чанки, whisper-server по HTTP). Запуск: `VOICEINK_E2E_LANG_FILE=<файл> VOICEINK_E2E_LANG_EXPECT=ru swift test --filter FileLanguageE2ETests` (приложение закрыто)
 - Запуск: `swift test`
 - Тесты в `Tests/VoiceInkTests/`
+
+### Model bench (замена моделей и движков)
+Любой кандидат на замену whisper-модели, qwen или бинарей whisper-server / llama-server проверяется ТОЛЬКО так — на реальной записи через продовый путь (bundled серверы, те же промпты `PostProcessingMode` и guard'ы `PostProcessingPipeline`, та же логика языка файла), а не через Ollama.
+- `./scripts/model-bench.sh --file <запись> --minutes 15` — текущие модели (baseline); `--whisper-model` / `--whisper-server` / `--llm-model` / `--llama-server` — кандидат; `--only asr|llm`; `--llm-input latest` — кормит LLM тем же ASR-выводом, что baseline (честное сравнение LLM). Приложение должно быть закрыто (порты 8178/8179 — бенч отказывается стартовать, если они заняты)
+- Результаты локально (содержат текст записи, НЕ в git): `~/Library/Application Support/VoiceInk/bench/runs/<run>/{report.md,run.json,reference-draft.txt}` + `SUMMARY.md` со всеми прогонами
+- Метрики ASR: WER/CER и F1 пунктуации против эталона, ×realtime, сек/чанк p50/p95, пик RAM сервера, язык (пробы с вероятностями — калибровку порога 0.8 надо перепроверять для каждой новой модели), пустые/упавшие/перепроверенные чанки, наличие CoreML-энкодера. Метрики LLM: **доля изменённых слов** (главный риск — перефразирование; пунктуация и регистр не считаются), F1 пунктуации «вход → выход», откаты guard'ами, сек/чанк, RAM
+- Эталон: `reference-draft.txt` из baseline-прогона, исправленный вручную (слова И пунктуация) и сохранённый как `bench/<имя записи>.reference.txt`. Заголовок `# max_seconds:` должен совпадать с `--minutes` прогона, иначе бенч падает сразу. Без эталона работают все метрики, кроме WER/CER/F1; `--baseline <run>` даёт расхождение с прошлым прогоном
+- **Шум между прогонами** (одна модель, тот же файл, M3 Max): whisper на Metal недетерминирован — ~0.1% слов отличаются; qwen (temperature 0.1, как в проде) — доля изменённых слов 4.3–5.1% на одном входе. Разницу меньше ~1 п.п. по изменённым словам не считать сигналом — гонять кандидата 2–3 раза
+- ASR идёт по одному чанку (чистые тайминги), без пользовательского словаря замен. Для нового движка whisper.cpp proactive restart каждые 100 запросов маскирует Metal-deadlock — отдельный soak-тест пока не сделан
 
 ### Ручные (TESTS.md)
 - 106 регрессионных тестов, smoke test из 7 проверок

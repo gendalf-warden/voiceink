@@ -123,12 +123,14 @@ Sources/
     └── UpdateController.swift          # Sparkle 2.x, «Check for Updates…»
 
 Tests/
-└── VoiceInkTests/                      # 140 юнит-тестов + opt-in e2e
+└── VoiceInkTests/                      # 156 юнит-тестов + opt-in e2e и model bench
     ├── AppStateTests, AudioConverterTests, ConfigTests, ConfigChangeEffectsTests,
     ├── KeyMapTests, PostProcessingModeTests, PostProcessingPipelineSmokeTests,
     ├── ProcessHygieneTests, StringExtensionsTests, TextInserterTests, TextReplacerTests,
     ├── TranscriberTests.swift          # фильтры, скрипты, решения о языке файла
-    └── FileLanguageE2ETests.swift      # opt-in: реальный файл (VOICEINK_E2E_LANG_FILE)
+    ├── FileLanguageE2ETests.swift      # opt-in: реальный файл (VOICEINK_E2E_LANG_FILE)
+    ├── BenchMetricsTests.swift         # метрики бенча (WER, пунктуация, изменённые слова)
+    └── ModelBench/                     # opt-in model bench (scripts/model-bench.sh)
 
 scripts/
 ├── pre-merge-check.sh                  # Валидация: swift build + swift test + release build
@@ -136,6 +138,7 @@ scripts/
 ├── release.sh                          # Публикация DMG + appcast + latest.json в gh-pages
 ├── preview-ui.sh                       # Быстрая итерация UI (UIPreview target)
 ├── upload-models.sh                    # Загрузка моделей в GitHub release models-v1
+├── model-bench.sh                      # Model bench: кандидаты моделей/движков на реальной записи
 └── sparkle-*.sh                        # EdDSA-ключи и подпись DMG для Sparkle
 
 build-app.sh                            # Сборка: dev (.app) / release (.app + DMG, нотаризация)
@@ -274,7 +277,8 @@ open VoiceInk.app        # запуск
 
 ## Тестирование
 
-- `swift test` — 140 юнит-тестов + opt-in e2e `FileLanguageE2ETests` (реальный файл, `VOICEINK_E2E_LANG_FILE`)
+- `swift test` — 156 юнит-тестов + opt-in e2e `FileLanguageE2ETests` (реальный файл, `VOICEINK_E2E_LANG_FILE`)
+- `./scripts/model-bench.sh` — model bench: кандидаты на замену моделей/движков на реальной записи через продовый путь (см. CLAUDE.md «Тестирование → Model bench»)
 - `./scripts/pre-merge-check.sh` — build + test + release build (0 warnings)
 - `TESTS.md` — 106 ручных тестов + smoke test из 7 проверок
 - Тестировать на: dev (M3 Max 36GB), M4 24GB, M2 8GB
@@ -382,6 +386,7 @@ whisper и llama теперь оба на Metal и делят GPU. Куда ко
     - **Qwen2.5-7B-Instruct** (Apache 2.0, ~4.5 GB) — приоритет 3, если 1.5B не хватит качества
     - **Gemma 2 2B** (Gemma terms, ~1.6 GB) — приоритет 4
     Метрики сравнения: качество пунктуации (на 15-мин эталонной транскрипции), скорость на чанк, размер бандла, RAM
+    **Инструмент: `scripts/model-bench.sh`** (CLAUDE.md «Тестирование → Model bench»). Baseline 2026-12-04, M3 Max, первые 15 мин русской записи встречи: whisper large-v3-turbo-q5_0 — 16× realtime, 1.19 с/чанк p50, 0.9 ГБ RAM; qwen2.5-3b — **меняет 4.3–5.1% слов** (в основном выкидывает вводные «ну/как бы», иногда переставляет фразы), 1.07 с/чанк, 3.2 ГБ RAM, 0 откатов guard'ами. WER и F1 пунктуации — после ручной правки эталона
 13. **Статистика диктовок**: счётчик слов за день/неделю/месяц
 14. **Обновление whisper.cpp** (приоритет повышен — см. Фаза 4.X п.9): сейчас локально v1.8.3-156, upstream v1.8.4+. **Главный мотив сейчас — Metal deadlock в `ggml_metal_rsets_init`**, который воспроизводится на ВСЕХ Mac (8ГБ и 36ГБ) при длинных файлах. Также: UTF-8 fix для русского, VAD timing fix для SRT, perf gains. Риски: 200+ коммитов в ggml, пересобрать lib/ в бандле, регрессировать все режимы
 15. **Встроенный видеообзор** (onboarding): короткое (30-60с) видео «как пользоваться» — Fn для диктовки, Replacements, Transcribe File. Показывать новым пользователям при первом запуске (после first-run wizard) или из меню Help… → Watch tutorial. Видео либо встроенное в бандл, либо стримится с GitHub Pages. Формат — экранкаст с озвучкой
