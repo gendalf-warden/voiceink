@@ -1,5 +1,5 @@
 #!/bin/bash
-# Publish a notarized DMG to GitHub Releases and update latest.json manifest.
+# Publish a notarized DMG to GitHub Pages (gh-pages): DMG, signed appcast.xml, latest.json, landing.
 #
 # Usage:
 #   ./scripts/release.sh                    # uses VERSION file
@@ -267,7 +267,13 @@ HTML
 
 cd "$PAGES_DIR"
 git add -A
-git -c user.email=ds@itquick.ai -c user.name="Dima Sushkov" commit --quiet -m "Release ${VERSION}" || \
+# Author = the machine's own git identity (global config; the clone has no local one).
+# Fail loudly if there is none — otherwise the `||` below would mislabel it "no changes".
+if ! git var GIT_AUTHOR_IDENT >/dev/null 2>&1; then
+    echo "ERROR: no git identity configured — set one with 'git config --global user.name ...' (and the address)" >&2
+    exit 1
+fi
+git commit --quiet -m "Release ${VERSION}" || \
     echo "       (no changes to commit — likely re-running release.sh)"
 git push --quiet origin gh-pages
 cd - >/dev/null
